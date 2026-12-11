@@ -1,8 +1,4 @@
-Ecco un `README.md` pensato per un repository pubblico da portfolio: è scritto in inglese (in linea con i testi di `mirconegri.com` e `form.html`), descrive l'architettura self-hosted su Homedroid + Cloudflare Tunnel e documenta endpoint, sicurezza e variabili d'ambiente senza esporre alcun dato sensibile.
 
-Puoi copiare tutto il blocco qui sotto e sostituire il contenuto del tuo attuale `README.md` su GitHub:
-
-```
 # my-form — Self-Hosted Contact Form Backend
 
 A lightweight, zero-bloat Node.js backend built to replace third-party form services (such as Formspree) on [mirconegri.com](https://mirconegri.com).
@@ -13,7 +9,7 @@ Designed to run with minimal memory footprint on an **Android smartphone home se
 
 ## Architecture
 
-```text
+```
 [ mirconegri.com ]
        │  POST /contact (JSON fetch or HTML form)
        ▼
