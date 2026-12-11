@@ -1,0 +1,1 @@
+{"dependencies":{"nodemailer":"^6.10.1"},"description":"Backend leggero per il modulo di contatto di mirconegri.com - salvataggio locale, email SMTP opzionale con casella esistente, niente Resend","engines":{"node":">=18"},"main":"server.js","name":"contact-backend-mirconegri","scripts":{"start":"node server.js"},"type":"module","version":"3.0.0"}

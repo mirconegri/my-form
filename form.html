@@ -1,0 +1,67 @@
+<!--
+  Form reale di mirconegri.com (sezione Transmit / CH 05).
+  Campi: name, email, message + checkbox privacy (obbligatoria) + honeypot "website".
+  Sostituisce l'action di Formspree con https://form.mirconegri.com/contact.
+  Mantiene le label minuscole e lo stile del sito: il CSS del sito resta quello che hai già.
+  Funziona in due modi:
+  - Senza JS: invio classico -> il backend reindirizza a /grazie.html
+  - Con JS (script sotto): invio in fetch() -> messaggio di successo inline, senza ricaricare
+-->
+<form id="contact-form" action="https://form.mirconegri.com/contact" method="POST">
+  <label for="name">name</label>
+  <input id="name" name="name" type="text" required minlength="2" maxlength="100" autocomplete="name">
+
+  <label for="email">email</label>
+  <input id="email" name="email" type="email" required maxlength="254" autocomplete="email">
+
+  <label for="message">message</label>
+  <textarea id="message" name="message" required minlength="10" maxlength="2000" rows="6"></textarea>
+
+  <!-- Honeypot anti-bot: NON togliere, NON rendere visibile. I bot lo compilano, gli umani no. -->
+  <div style="position:absolute;left:-9999px;top:auto;width:1px;height:1px;overflow:hidden;" aria-hidden="true">
+    <label for="website">Lascia vuoto questo campo</label>
+    <input id="website" name="website" type="text" tabindex="-1" autocomplete="off" value="">
+  </div>
+
+  <label>
+    <input type="checkbox" name="privacy" value="on" required>
+    I have read and accept the <a href="/privacy.html">privacy policy</a>.
+  </label>
+
+  <button type="submit" id="submit-btn">send</button>
+  <p id="form-status" role="status" aria-live="polite"></p>
+</form>
+
+<script>
+document.getElementById('contact-form').addEventListener('submit', async function (e) {
+  e.preventDefault();
+  const form = e.target;
+  const status = document.getElementById('form-status');
+  const btn = document.getElementById('submit-btn');
+  btn.disabled = true;
+  status.textContent = 'sending...';
+
+  try {
+    const res = await fetch(form.action, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+      body: JSON.stringify(Object.fromEntries(new FormData(form).entries())),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.ok) {
+      status.textContent = 'Thanks! Message sent.';
+      form.reset();
+    } else if (res.status === 429) {
+      status.textContent = 'Too many messages. Try again in 15 minutes.';
+    } else if (data.fields && data.fields.includes('privacy')) {
+      status.textContent = 'Please accept the privacy policy.';
+    } else {
+      status.textContent = 'Check the fields: name (min. 2 chars), valid email, message (min. 10 chars).';
+    }
+  } catch (err) {
+    status.textContent = 'Network error. Try again in a moment.';
+  } finally {
+    btn.disabled = false;
+  }
+});
+</script>

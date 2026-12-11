@@ -1,0 +1,367 @@
+// Backend modulo contatto mirconegri.com — v3, SENZA Resend e SENZA nuovi account
+// Campi reali del sito: name, email, message + checkbox privacy.
+// Default (consigliato): SOLO salvataggio locale in data/messages.jsonl.
+//   Leggi i messaggi dalla dashboard di Homedroid, oppure da
+//   https://form.mirconegri.com/admin?token=ADMIN_TOKEN
+//   oppure da https://form.mirconegri.com/messages?token=ADMIN_TOKEN (JSON)
+// Opzionale, solo se lo vuoi: email via SMTP con una casella che hai GIÀ
+//   (es. form@mirconegri.com). Niente Resend, niente nuovi servizi.
+//   Se SMTP_HOST / SMTP_USER / SMTP_PASS sono vuoti, la mail è disattivata
+//   e non succede niente: il messaggio viene solo salvato.
+// Opzionale: Telegram via Bot API (solo token + chat id).
+// Endpoint:
+//   GET  /          -> health check
+//   GET  /health    -> health check
+//   POST /contact   -> riceve il form (JSON o form-urlencoded)
+//   GET  /admin?token=ADMIN_TOKEN     -> pagina semplice con i messaggi
+//   GET  /messages?token=ADMIN_TOKEN  -> ultimi 50 messaggi in JSON
+import http from 'node:http';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import nodemailer from 'nodemailer';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+const PORT = parseInt(process.env.PORT || '3005', 10);
+const HOST = process.env.HOST || '0.0.0.0';
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || 'https://mirconegri.com,https://www.mirconegri.com')
+  .split(',').map(s => s.trim()).filter(Boolean);
+// DATA_DIR: di default ./data dentro il progetto. Se Homedroid ti dà una
+// cartella persistente che sopravvive ai redeploy, impostala qui via env
+// (es. DATA_DIR=/data/messaggi) così i messaggi non si perdono al prossimo deploy.
+// In ogni caso, PRIMA di ogni redeploy scarica una copia di messages.jsonl.
+const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(__dirname, 'data');
+const DATA_FILE = path.join(DATA_DIR, 'messages.jsonl');
+
+// --- Email via SMTP (OPZIONALE, casella che hai già) ---
+const SMTP_HOST = (process.env.SMTP_HOST || '').trim();
+const SMTP_PORT = parseInt(process.env.SMTP_PORT || '587', 10);
+const SMTP_USER = (process.env.SMTP_USER || '').trim();
+const SMTP_PASS = (process.env.SMTP_PASS || '').trim();
+const SMTP_FROM = (process.env.SMTP_FROM || SMTP_USER || '').trim();
+const EMAIL_TO = (process.env.EMAIL_TO || 'form@mirconegri.com').trim();
+const SMTP_CONFIGURED = Boolean(SMTP_HOST && SMTP_USER && SMTP_PASS);
+
+// --- Telegram (opzionale) ---
+const TELEGRAM_BOT_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+const TELEGRAM_CHAT_ID = (process.env.TELEGRAM_CHAT_ID || '').trim();
+
+const ADMIN_TOKEN = (process.env.ADMIN_TOKEN || '').trim();
+// ATTENZIONE redirect: il sito è una single-page, il form sta nella home.
+// /grazie.html NON esiste ancora sul sito: il file grazie.html è incluso
+// in questo zip, caricalo insieme al sito, oppure cambia REDIRECT_SUCCESS_URL
+// in https://mirconegri.com/ se preferisci tornare alla home.
+// /contatti.html non esiste: in caso di errore si torna alla home.
+const REDIRECT_SUCCESS = process.env.REDIRECT_SUCCESS_URL || 'https://mirconegri.com/grazie.html';
+const REDIRECT_ERROR = process.env.REDIRECT_ERROR_URL || 'https://mirconegri.com/?errore=1';
+
+const MAX_BODY = 100 * 1024; // 100 KB
+const RATE_WINDOW_MS = 15 * 60 * 1000; // 15 minuti
+const RATE_MAX = 5; // max 5 invii per finestra per IP
+const rateLimit = new Map(); // ip -> [timestamp, ...]
+
+// ---------- Utility ----------
+
+function getClientIp(req) {
+  const cfIp = req.headers['cf-connecting-ip'];
+  if (typeof cfIp === 'string' && cfIp) return cfIp.trim();
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff) return xff.split(',')[0].trim();
+  return req.socket.remoteAddress || 'unknown';
+}
+
+function isRateLimited(ip) {
+  const now = Date.now();
+  const hits = (rateLimit.get(ip) || []).filter(t => now - t < RATE_WINDOW_MS);
+  if (hits.length >= RATE_MAX) {
+    rateLimit.set(ip, hits);
+    return true;
+  }
+  hits.push(now);
+  rateLimit.set(ip, hits);
+  if (rateLimit.size > 1000) {
+    for (const [k, v] of rateLimit) {
+      if (v.every(t => now - t >= RATE_WINDOW_MS)) rateLimit.delete(k);
+    }
+  }
+  return false;
+}
+
+function clean(value, max) {
+  if (typeof value !== 'string') return '';
+  return value
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
+    .replace(/<[^>]*>/g, '')
+    .trim()
+    .slice(0, max);
+}
+
+function isValidEmail(email) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email) && email.length <= 254;
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function setCors(req, res) {
+  const origin = req.headers.origin;
+  if (origin && ALLOWED_ORIGINS.includes(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+  }
+  res.setHeader('Access-Control-Allow-Methods', 'POST, GET, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+}
+
+function sendJson(res, status, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(body);
+}
+
+function wantsJson(req) {
+  const accept = String(req.headers.accept || '');
+  const ct = String(req.headers['content-type'] || '');
+  return ct.includes('application/json') || accept.includes('application/json');
+}
+
+function isAllowedRedirect(url) {
+  if (!url || typeof url !== 'string') return false;
+  try {
+    const u = new URL(url);
+    return ALLOWED_ORIGINS.includes(u.origin);
+  } catch { return false; }
+}
+
+// --- Email via SMTP con la tua casella esistente (nodemailer, puro JS, niente compilazione) ---
+async function sendEmail(record) {
+  if (!SMTP_CONFIGURED) return false;
+  try {
+    const transporter = nodemailer.createTransport({
+      host: SMTP_HOST,
+      port: SMTP_PORT,
+      secure: SMTP_PORT === 465, // true solo per porta 465, false per 587 (STARTTLS)
+      auth: { user: SMTP_USER, pass: SMTP_PASS },
+    });
+    await transporter.sendMail({
+      from: SMTP_FROM,
+      to: EMAIL_TO,
+      replyTo: record.email,
+      subject: `Nuovo messaggio da ${record.name} — mirconegri.com`,
+      text:
+        `Nuovo messaggio da mirconegri.com\n\n` +
+        `Name: ${record.name}\n` +
+        `Email: ${record.email}\n` +
+        `Data: ${record.createdAt}\n\n` +
+        `${record.message}\n\n` +
+        `---\nRispondi direttamente a questa email per rispondere al mittente.`,
+      html:
+        `<p><strong>Nuovo messaggio da mirconegri.com</strong></p>` +
+        `<p><strong>Name:</strong> ${escapeHtml(record.name)}<br>` +
+        `<strong>Email:</strong> ${escapeHtml(record.email)}<br>` +
+        `<strong>Data:</strong> ${escapeHtml(record.createdAt)}</p>` +
+        `<p>${escapeHtml(record.message).replace(/\n/g, '<br>')}</p>`,
+    });
+    return true;
+  } catch (err) {
+    console.error('[email] errore:', err.message);
+    return false;
+  }
+}
+
+async function sendTelegram(record) {
+  if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) return false;
+  try {
+    const text =
+      `<b>📬 Nuovo messaggio da mirconegri.com</b>\n\n` +
+      `<b>Name:</b> ${escapeHtml(record.name)}\n` +
+      `<b>Email:</b> ${escapeHtml(record.email)}\n\n` +
+      `${escapeHtml(record.message)}`;
+    const resp = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: TELEGRAM_CHAT_ID, text, parse_mode: 'HTML', disable_web_page_preview: true }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!resp.ok) console.error('[telegram] HTTP', resp.status, await resp.text().catch(() => ''));
+    return resp.ok;
+  } catch (err) {
+    console.error('[telegram] errore:', err.message);
+    return false;
+  }
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > MAX_BODY) { req.destroy(); reject(new Error('Body troppo grande')); return; }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+function parseBody(raw, contentType) {
+  if (contentType.includes('application/json')) {
+    try { return JSON.parse(raw || '{}'); } catch { return {}; }
+  }
+  const params = new URLSearchParams(raw);
+  const obj = {};
+  for (const [k, v] of params.entries()) obj[k] = v;
+  return obj;
+}
+
+async function readMessages() {
+  try {
+    const content = await fs.readFile(DATA_FILE, 'utf8');
+    if (!content.trim()) return [];
+    return content.trim().split('\n').reverse().slice(0, 50).map(l => JSON.parse(l));
+  } catch {
+    return [];
+  }
+}
+
+// ---------- Handler POST /contact ----------
+
+async function handleContact(req, res) {
+  const ip = getClientIp(req);
+  const jsonMode = wantsJson(req);
+
+  if (isRateLimited(ip)) {
+    console.log(`[rate-limit] IP ${ip} bloccato`);
+    if (jsonMode) return sendJson(res, 429, { ok: false, error: 'Troppi invii. Riprova tra 15 minuti.' });
+    res.writeHead(303, { Location: REDIRECT_ERROR + '&motivo=troppi-invii' });
+    return res.end();
+  }
+
+  let raw;
+  try { raw = await readBody(req); }
+  catch { return jsonMode ? sendJson(res, 413, { ok: false, error: 'Messaggio troppo grande.' }) : (res.writeHead(303, { Location: REDIRECT_ERROR }), res.end()); }
+
+  const data = parseBody(raw, String(req.headers['content-type'] || ''));
+
+  // --- Honeypot: campo nascosto "website". Se compilato = bot ---
+  if (data.website && String(data.website).trim() !== '') {
+    console.log(`[spam] Honeypot compilato da ${ip}:`, String(data.website).slice(0, 80));
+    if (jsonMode) return sendJson(res, 200, { ok: true, id: 'spam' });
+    res.writeHead(303, { Location: REDIRECT_SUCCESS });
+    return res.end();
+  }
+
+  // --- Validazione e sanitizzazione ---
+  const name = clean(data.name ?? data.nome, 100);
+  const email = clean(data.email, 254).toLowerCase();
+  const message = clean(data.message ?? data.messaggio, 2000);
+  const privacyAccepted = data.privacy === true || data.privacy === 'on' || data.privacy === 'true' || data.privacy === '1';
+
+  const errors = [];
+  if (name.length < 2) errors.push('name');
+  if (!isValidEmail(email)) errors.push('email');
+  if (message.length < 10) errors.push('message');
+  if (!privacyAccepted) errors.push('privacy');
+
+  if (errors.length > 0) {
+    if (jsonMode) return sendJson(res, 400, { ok: false, error: 'Campi non validi.', fields: errors });
+    res.writeHead(303, { Location: REDIRECT_ERROR + '&motivo=validazione' });
+    return res.end();
+  }
+
+  // --- Salvataggio locale (JSONL: una riga JSON per messaggio) ---
+  const record = {
+    id: crypto.randomUUID(),
+    createdAt: new Date().toISOString(),
+    ip,
+    userAgent: String(req.headers['user-agent'] || '').slice(0, 200),
+    name, email, message,
+    privacyAccepted: true,
+  };
+  try {
+    await fs.mkdir(DATA_DIR, { recursive: true });
+    await fs.appendFile(DATA_FILE, JSON.stringify(record) + '\n', 'utf8');
+  } catch (err) {
+    console.error('[save] errore salvataggio:', err);
+    if (jsonMode) return sendJson(res, 500, { ok: false, error: 'Errore interno. Riprova più tardi.' });
+    res.writeHead(303, { Location: REDIRECT_ERROR });
+    return res.end();
+  }
+
+  // --- Notifiche (fire-and-forget: non bloccano la risposta se falliscono) ---
+  sendEmail(record).then(ok => { if (ok) console.log('[email] inviata a', EMAIL_TO); }).catch(() => {});
+  sendTelegram(record).catch(() => {});
+
+  console.log(`[ok] Messaggio ${record.id} da ${name} <${email}>`);
+
+  if (jsonMode) return sendJson(res, 200, { ok: true, id: record.id });
+
+  const redirect = isAllowedRedirect(data._redirect) ? data._redirect : REDIRECT_SUCCESS;
+  res.writeHead(303, { Location: redirect });
+  return res.end();
+}
+
+// ---------- Server ----------
+
+const server = http.createServer(async (req, res) => {
+  try {
+    setCors(req, res);
+    const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+
+    if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
+
+    const origin = req.headers.origin;
+    if (origin && req.method === 'POST' && !ALLOWED_ORIGINS.includes(origin)) {
+      return sendJson(res, 403, { ok: false, error: 'Origine non consentita.' });
+    }
+
+    if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/health')) {
+      return sendJson(res, 200, { ok: true, service: 'contact-backend-mirconegri', time: new Date().toISOString() });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/contact') {
+      return await handleContact(req, res);
+    }
+
+    if (req.method === 'GET' && (url.pathname === '/messages' || url.pathname === '/admin')) {
+      if (!ADMIN_TOKEN) {
+        if (url.pathname === '/admin') { res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end('<h1>Admin disattivato</h1><p>Imposta ADMIN_TOKEN nelle variabili d\'ambiente.</p>'); }
+        return sendJson(res, 403, { ok: false, error: 'Lettura messaggi disattivata.' });
+      }
+      const token = url.searchParams.get('token') || req.headers['x-admin-token'];
+      if (token !== ADMIN_TOKEN) {
+        if (url.pathname === '/admin') { res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end('<h1>Token non valido</h1><p>Apri /admin?token=IL_TUO_ADMIN_TOKEN</p>'); }
+        return sendJson(res, 401, { ok: false, error: 'Token non valido.' });
+      }
+      const messages = await readMessages();
+      if (url.pathname === '/messages') {
+        return sendJson(res, 200, { ok: true, count: messages.length, messages });
+      }
+      // Pagina admin semplice, leggibile da browser
+      const rows = messages.map(m =>
+        `<article style="border:1px solid #555;padding:12px;margin:12px 0;">` +
+        `<strong>${escapeHtml(m.name)}</strong> &lt;${escapeHtml(m.email)}&gt;<br>` +
+        `<small>${escapeHtml(m.createdAt)}</small><p>${escapeHtml(m.message).replace(/\n/g, '<br>')}</p></article>`
+      ).join('') || '<p>Nessun messaggio ancora.</p>';
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(`<!doctype html><html><head><meta charset="utf-8"><title>Messaggi — mirconegri.com</title></head><body style="background:#111;color:#eee;font-family:monospace;max-width:800px;margin:0 auto;padding:16px;"><h1>Messaggi ricevuti (${messages.length})</h1>${rows}</body></html>`);
+    }
+
+    return sendJson(res, 404, { ok: false, error: 'Not found' });
+  } catch (err) {
+    console.error('[server] errore:', err);
+    if (!res.headersSent) sendJson(res, 500, { ok: false, error: 'Errore interno.' });
+  }
+});
+
+server.listen(PORT, HOST, () => {
+  console.log(`✅ Contact backend in ascolto su http://${HOST}:${PORT}`);
+  console.log(`   Origini consentite: ${ALLOWED_ORIGINS.join(', ')}`);
+  console.log(`   Salvataggio locale: attivo -> ${DATA_FILE}`);
+  console.log(`   Email (SMTP): ${SMTP_CONFIGURED ? `attiva -> ${EMAIL_TO} via ${SMTP_HOST}:${SMTP_PORT}` : 'disattivata (solo salvataggio locale, nessun account esterno)'}`);
+  console.log(`   Telegram: ${TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID ? 'attivo' : 'disattivato (opzionale)'}`);
+});
