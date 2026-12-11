@@ -1,64 +1,41 @@
-
 # my-form — Self-Hosted Contact Form Backend
 
-A lightweight, zero-bloat Node.js backend built to replace third-party form services (such as Formspree) on [mirconegri.com](https://mirconegri.com).
+[![Node.js](https://img.shields.io/badge/Node.js-18%2B-339933?style=for-the-badge&logo=node.js&logoColor=white)](https://nodejs.org/)
+[![License](https://img.shields.io/badge/License-MIT-green?style=for-the-badge)](LICENSE)
 
-Designed to run with minimal memory footprint on an **Android smartphone home server** via [Homedroid](https://homedroid.seltiv.com/) (Alpine Linux / `proot`) and exposed securely over HTTPS using **Cloudflare Tunnel**—with no router port forwarding and no external SaaS accounts required[cite: 1, 9, 11].
+A lightweight Node.js backend built to replace third-party form services (such as Formspree) for the contact form on [mirconegri.com](https://mirconegri.com).
 
----
+It runs on an **Android smartphone home server** via [Homedroid](https://homedroid.seltiv.com/) and is exposed securely over HTTPS at [form.mirconegri.com](https://form.mirconegri.com) using **Cloudflare Tunnel** — with no router port forwarding and no external SaaS accounts required. Submissions are saved locally by default; email and Telegram notifications are optional.
 
-## Architecture
+## Table of Contents
 
-```
-[ mirconegri.com ]
-       │  POST /contact (JSON fetch or HTML form)
-       ▼
-[ Cloudflare Tunnel ]  ──►  [https://form.mirconegri.com](https://form.mirconegri.com) (HTTPS / SSL)
-       │
-       ▼
-[ Homedroid Server ]   ──►  Node.js HTTP Server (Port 3005)
-       ├──► Local Storage (data/messages.jsonl)
-       ├──► Built-in Web & JSON Admin Viewer (/admin, /messages)
-       └──► Optional Alerts (SMTP via Nodemailer / Telegram Bot API)
+- [Features](#features)
+- [Tech Stack](#tech-stack)
+- [Project Structure](#project-structure)
+- [Getting Started](#getting-started)
+- [Usage](#usage)
+- [Configuration and Environment](#configuration-and-environment)
+- [Contributing](#contributing)
+- [License](#license)
 
-```
+## Features
 
----
+- **Local-first storage:** Submissions are saved to newline-delimited JSON (`data/messages.jsonl`) with no external service required.
+- **Progressive enhancement:** Handles both asynchronous `fetch()` (`application/json`) requests with inline UI feedback and standard HTML `<form>` submissions (`application/x-www-form-urlencoded`) with HTTP `303` redirects.
+- **Built-in admin dashboard & API:** Token-authenticated HTML viewer (`/admin`) and JSON endpoint (`/messages`) to inspect the latest 50 submissions from any browser.
+- **Strict CORS policy:** Rejects cross-origin `POST` requests not originating from configured allowlisted domains.
+- **Honeypot trap:** Silently discards bot submissions that fill out the hidden `website` field while returning a simulated success response.
+- **In-memory rate limiting:** Caps submissions at 5 requests per 15 minutes per IP, reading real client IPs from `CF-Connecting-IP` / `X-Forwarded-For` headers.
+- **Input sanitization & validation:** Strips HTML tags and control characters, enforces field length limits (`name`, `email`, `message`), validates email syntax, and requires explicit privacy policy consent.
+- **Open-redirect protection:** Validates any custom `_redirect` target against `ALLOWED_ORIGINS` before issuing a redirect.
+- **Optional non-blocking notifications:** SMTP email forwarding (via `nodemailer`) and Telegram Bot API alerts as fire-and-forget hooks. With both left unconfigured, the backend works in local-only mode.
 
-## Key Features
+## Tech Stack
 
-* **Zero External Dependencies by Default:** Stores submissions locally in newline-delimited JSON (`messages.jsonl`) without requiring third-party email APIs or paid tiers.
-
-
-* **Progressive Enhancement:** Handles both asynchronous `fetch()` (`application/json`) requests with inline UI feedback and standard HTML `<form>` submissions (`application/x-www-form-urlencoded`) with HTTP `303` redirects.
-
-
-* **Built-in Admin Dashboard & API:** Includes a lightweight, token-authenticated HTML viewer (`/admin`) and JSON endpoint (`/messages`) to inspect the latest 50 submissions from any browser.
-
-
-* **Multi-Layer Anti-Spam & Security:**
-* **Strict CORS Policy:** Rejects cross-origin `POST` requests not originating from configured allowlisted domains.
-
-
-* **Honeypot Trap:** Silently discards bot submissions that fill out the hidden `website` field while returning a simulated success response.
-
-
-* **In-Memory Rate Limiting:** Caps submissions at **5 requests per 15 minutes per IP**, reading real client IPs from `CF-Connecting-IP` / `X-Forwarded-For` headers.
-
-
-* **Input Sanitization & Validation:** Strips HTML tags and control characters, enforces field length limits (`name`, `email`, `message`), validates email syntax, and requires explicit privacy policy consent.
-
-
-* **Open-Redirect Protection:** Validates any custom `_redirect` target against `ALLOWED_ORIGINS` before issuing a redirect.
-
-
-
-
-* **Optional Non-Blocking Notifications:** Supports SMTP email forwarding (via `nodemailer`, pure JS with no native compilation) and Telegram Bot API alerts as fire-and-forget hooks.
-
-
-
----
+- **Language:** JavaScript (ES modules, Node.js >= 18)
+- **Runtime:** Plain Node.js `http` server — no web framework
+- **Storage:** Local newline-delimited JSON (`data/messages.jsonl`)
+- **Optional dependencies:** `nodemailer` (SMTP email notifications only)
 
 ## Project Structure
 
@@ -69,123 +46,83 @@ my-form/
 ├── form.html        # Drop-in HTML form + progressive fetch() script for the frontend
 ├── grazie.html      # Fallback confirmation page for non-JS form submissions
 ├── .env.example     # Environment variable template
+├── data/            # Stored submissions (messages.jsonl)
 └── .gitignore       # Excludes node_modules, .env, and stored message logs
-
 ```
 
----
+## Getting Started
 
-## API Endpoints
+### Prerequisites
 
-| Method | Endpoint | Auth | Description |
-| --- | --- | --- | --- |
-| `GET` | `/` or `/health` | Public | Health check returning service status and UTC timestamp
+- Node.js 18 or later
+- npm
 
- |
-| `POST` | `/contact` | CORS / Public | Accepts form submissions (`JSON` or `form-urlencoded`)
+### Installation
 
- |
-| `GET` | `/admin?token=<TOKEN>` | `ADMIN_TOKEN` | Renders a minimal dark-themed HTML view of received messages
-
- |
-| `GET` | `/messages?token=<TOKEN>` | `ADMIN_TOKEN` | Returns the latest 50 messages as a JSON payload
-
- |
-
----
-
-## Environment Variables
-
-Configure these variables in your deployment environment (or copy `.env.example` to `.env` for local development—never commit `.env` to Git):
-
-| Variable | Required | Default | Description |
-| --- | --- | --- | --- |
-| `PORT` | No | `3005` | Port the HTTP server listens on
-
- |
-| `HOST` | No | `0.0.0.0` | Network interface bind address
-
- |
-| `ALLOWED_ORIGINS` | Yes | `https://mirconegri.com,https://www.mirconegri.com` | Comma-separated origins allowed for CORS and redirects
-
- |
-| `REDIRECT_SUCCESS_URL` | No | `https://mirconegri.com/grazie.html` | Redirect target after a standard HTML form submission
-
- |
-| `REDIRECT_ERROR_URL` | No | `https://mirconegri.com/?errore=1` | Redirect target on validation or rate-limit errors
-
- |
-| `ADMIN_TOKEN` | Recommended | *(disabled)* | Secret token required to access `/admin` and `/messages`
-
- |
-| `DATA_DIR` | No | `./data` | Custom directory path for `messages.jsonl` (useful for persistent storage across redeploys)
-
- |
-| `SMTP_HOST` | No | *(disabled)* | SMTP server hostname for optional email notifications
-
- |
-| `SMTP_PORT` | No | `587` | SMTP port (`465` for SSL, `587` for STARTTLS)
-
- |
-| `SMTP_USER` | No | — | SMTP authentication username
-
- |
-| `SMTP_PASS` | No | — | SMTP authentication password / app password
-
- |
-| `SMTP_FROM` | No | `SMTP_USER` | Sender email address
-
- |
-| `EMAIL_TO` | No | `form@mirconegri.com` | Recipient email address
-
- |
-| `TELEGRAM_BOT_TOKEN` | No | *(disabled)* | Optional Telegram Bot API token
-
- |
-| `TELEGRAM_CHAT_ID` | No | *(disabled)* | Optional Telegram target chat ID
-
- |
-
----
-
-## Local Development
-
-```
-git clone [https://github.com/mirconegri/my-form.git](https://github.com/mirconegri/my-form.git)
+```bash
+git clone https://github.com/mirconegri/my-form.git
 cd my-form
 cp .env.example .env
 npm install
 npm start
-
 ```
 
-The server will start on `http://localhost:3005`.
+The server starts on `http://localhost:3005`.
 
----
+## Usage
 
-## Self-Hosting Deployment (Homedroid + Cloudflare Tunnel)
+### API Endpoints
 
-1. **Homedroid Deployments:**
-* Connect this repository (`branch: main`).
+| Method | Endpoint | Auth | Description |
+| --- | --- | --- | --- |
+| `GET` | `/` or `/health` | Public | Health check returning service status and UTC timestamp |
+| `POST` | `/contact` | CORS / Public | Accepts form submissions (`JSON` or `form-urlencoded`) |
+| `GET` | `/admin?token=<TOKEN>` | `ADMIN_TOKEN` | Renders an HTML view of received messages |
+| `GET` | `/messages?token=<TOKEN>` | `ADMIN_TOKEN` | Returns the latest 50 messages as JSON |
 
+Submit a message:
 
-* Set **Build command** to `npm install` and **Start command** to `node server.js`.
+```bash
+curl -X POST https://form.mirconegri.com/contact \
+  -H 'Content-Type: application/json' \
+  -H 'Origin: https://mirconegri.com' \
+  -d '{"name": "Jane Doe", "email": "jane@example.com", "message": "Hello!", "privacy": true}'
+```
 
+### Self-Hosting Deployment (Homedroid + Cloudflare Tunnel)
 
-* Set **Port** to `3005` and add the required environment variables in the dashboard UI.
+1. **Homedroid:** Connect this repository (branch `main`). Set the build command to `npm install` and the start command to `node server.js`, port `3005`, and add the required environment variables in the dashboard. Set `DATA_DIR` to a persistent folder outside the deployment directory so `messages.jsonl` is preserved across redeployments.
+2. **Cloudflare Tunnel:** In Cloudflare Zero Trust → Networks → Tunnels, add a Public Hostname (`form.mirconegri.com`) pointing to the backend on the Homedroid host (port `3005`).
+3. **Frontend integration:** Embed `form.html` into the contact section of the website and serve `grazie.html` as the no-JS fallback.
 
+## Configuration and Environment
 
-* *(Tip)* Set `DATA_DIR` to a persistent folder outside the deployment directory so `messages.jsonl` is preserved across redeployments.
+Copy `.env.example` to `.env` for local development — never commit `.env` to Git. In Homedroid, set the same variables in the dashboard instead of uploading a `.env` file.
 
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `PORT` | No | `3005` | Port the HTTP server listens on |
+| `HOST` | No | `0.0.0.0` | Network interface bind address |
+| `ALLOWED_ORIGINS` | Yes | `https://mirconegri.com,https://www.mirconegri.com` | Comma-separated origins allowed for CORS and redirects |
+| `REDIRECT_SUCCESS_URL` | No | `https://mirconegri.com/grazie.html` | Redirect target after a standard HTML form submission |
+| `REDIRECT_ERROR_URL` | No | `https://mirconegri.com/?errore=1` | Redirect target on validation or rate-limit errors |
+| `ADMIN_TOKEN` | Recommended | *(disabled)* | Secret token required to access `/admin` and `/messages`; when unset, both endpoints return 403 |
+| `DATA_DIR` | No | `./data` | Custom directory for `messages.jsonl` (useful for persistent storage across redeploys) |
+| `SMTP_HOST` | No | *(disabled)* | SMTP server hostname for optional email notifications |
+| `SMTP_PORT` | No | `587` | SMTP port (`465` for SSL, `587` for STARTTLS) |
+| `SMTP_USER` | No | — | SMTP authentication username |
+| `SMTP_PASS` | No | — | SMTP authentication password / app password |
+| `SMTP_FROM` | No | `SMTP_USER` | Sender email address |
+| `EMAIL_TO` | No | `form@mirconegri.com` | Recipient email address |
+| `TELEGRAM_BOT_TOKEN` | No | *(disabled)* | Optional Telegram Bot API token |
+| `TELEGRAM_CHAT_ID` | No | *(disabled)* | Optional Telegram target chat ID |
 
+## Contributing
 
+Contributions are welcome — especially fixes to validation, security, or the admin viewer. See [CONTRIBUTING.md](CONTRIBUTING.md) for how to contribute.
 
-2. **Cloudflare Tunnel:**
-* In **Cloudflare Zero Trust → Networks → Tunnels**, add a **Public Hostname** (`form.mirconegri.com`) pointing to `http://localhost:3005`.
+Maintained by **Mirco Negri** — Computer Science @ UniTrento.
 
+## License
 
-
-
-3. **Frontend Integration:**
-* Embed `form.html` into the contact section of the website and upload `grazie.html` to the site root as a no-JS fallback.
-
+This project is licensed under the MIT License — see the [LICENSE](LICENSE) file for details.
