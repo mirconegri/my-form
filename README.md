@@ -24,10 +24,11 @@ It runs on an **Android smartphone home server** via [Homedroid](https://homedro
 - **Progressive enhancement:** Handles both asynchronous `fetch()` (`application/json`) requests with inline UI feedback and standard HTML `<form>` submissions (`application/x-www-form-urlencoded`) with HTTP `303` redirects.
 - **Built-in admin dashboard & API:** Token-authenticated HTML viewer (`/admin`) and JSON endpoint (`/messages`) to inspect the latest 50 submissions from any browser.
 - **Strict CORS policy:** Rejects cross-origin `POST` requests not originating from configured allowlisted domains.
-- **Honeypot trap:** Silently discards bot submissions that fill out the hidden `website` field while returning a simulated success response.
+- **Honeypot trap:** Silently discards bot submissions that fill out the hidden `website` or `_gotcha` field while returning a simulated success response.
 - **In-memory rate limiting:** Caps submissions at 5 requests per 15 minutes per IP, reading real client IPs from `CF-Connecting-IP` / `X-Forwarded-For` headers.
 - **Input sanitization & validation:** Strips control characters, enforces field length limits (`name`, `email`, `message`; the message needs at least 2 characters), validates email syntax, and requires explicit privacy policy consent. Text is stored as typed and escaped wherever it is shown (admin page, email, Telegram), so characters like `<` and `>` are kept.
 - **Minimal data:** Each record holds only id, date, name, email, message and the consent flag. IP address and user agent are never stored or logged: the IP is used in memory only for rate limiting and is lost on restart.
+- **Protected reading:** `/admin` and `/messages` compare the token in constant time, block an IP after 10 wrong tokens in 15 minutes (HTTP 429), and answer with `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `noindex` and a strict Content-Security-Policy on the page. Tracked IPs are capped at 10,000 so the in-memory maps cannot grow without limit.
 - **Open-redirect protection:** Validates any custom `_redirect` target against `ALLOWED_ORIGINS` before issuing a redirect.
 - **Optional non-blocking notifications:** SMTP email forwarding (via `nodemailer`) and Telegram Bot API alerts as fire-and-forget hooks. With both left unconfigured, the backend works in local-only mode.
 
@@ -36,7 +37,7 @@ It runs on an **Android smartphone home server** via [Homedroid](https://homedro
 - **Language:** JavaScript (ES modules, Node.js >= 18)
 - **Runtime:** Plain Node.js `http` server — no web framework
 - **Storage:** Local newline-delimited JSON (`data/messages.jsonl`)
-- **Optional dependencies:** `nodemailer` (SMTP email notifications only)
+- **Optional dependencies:** `nodemailer` 10 (SMTP email notifications only). It is loaded only when SMTP is configured, and it needs Node.js 20 or later; without SMTP, Node.js 18 is enough.
 
 ## Project Structure
 
@@ -107,7 +108,7 @@ Copy `.env.example` to `.env` for local development — never commit `.env` to G
 | `ALLOWED_ORIGINS` | Yes | `https://mirconegri.com,https://www.mirconegri.com` | Comma-separated origins allowed for CORS and redirects |
 | `REDIRECT_SUCCESS_URL` | No | `https://mirconegri.com/grazie.html` | Redirect target after a standard HTML form submission |
 | `REDIRECT_ERROR_URL` | No | `https://mirconegri.com/?errore=1` | Redirect target on validation or rate-limit errors |
-| `ADMIN_TOKEN` | Recommended | *(disabled)* | Secret token required to access `/admin` and `/messages`; when unset, both endpoints return 403 |
+| `ADMIN_TOKEN` | Recommended | *(disabled)* | Secret token required to access `/admin` and `/messages`; when unset, both endpoints return 403. Use at least 24 random characters: the server warns at startup if it is shorter |
 | `DATA_DIR` | No | `./data` | Custom directory for `messages.jsonl` (useful for persistent storage across redeploys) |
 | `SMTP_HOST` | No | *(disabled)* | SMTP server hostname for optional email notifications |
 | `SMTP_PORT` | No | `587` | SMTP port (`465` for SSL, `587` for STARTTLS) |

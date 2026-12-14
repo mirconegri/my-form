@@ -20,12 +20,11 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import nodemailer from 'nodemailer';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 // Compare in /health: se la vedi, Homedroid sta eseguendo questa versione del file.
-const BUILD = '2026-12-14-minimal-data';
+const BUILD = '2026-12-14-security';
 const PORT = parseInt(process.env.PORT || '3005', 10);
 const HOST = process.env.HOST || '0.0.0.0';
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || 'https://mirconegri.com,https://www.mirconegri.com')
@@ -63,6 +62,9 @@ const MAX_BODY = 100 * 1024; // 100 KB
 const RATE_WINDOW_MS = 15 * 60 * 1000; // 15 minuti
 const RATE_MAX = 5; // max 5 invii per finestra per IP
 const rateLimit = new Map(); // ip -> [timestamp, ...]
+const ADMIN_FAIL_MAX = 10; // token sbagliati consentiti per finestra e per IP
+const adminFails = new Map(); // ip -> [timestamp, ...] dei soli tentativi falliti
+const MAX_TRACKED = 10000; // tetto agli IP tenuti in memoria (anti-esaurimento)
 
 // ---------- Utility ----------
 
@@ -83,12 +85,41 @@ function isRateLimited(ip) {
   }
   hits.push(now);
   rateLimit.set(ip, hits);
-  if (rateLimit.size > 1000) {
-    for (const [k, v] of rateLimit) {
-      if (v.every(t => now - t >= RATE_WINDOW_MS)) rateLimit.delete(k);
-    }
-  }
+  trimMap(rateLimit, now);
   return false;
+}
+
+// Toglie le voci scadute; se ne restano troppe, butta le più vecchie.
+function trimMap(map, now) {
+  if (map.size <= 1000) return;
+  for (const [k, v] of map) {
+    if (v.every(t => now - t >= RATE_WINDOW_MS)) map.delete(k);
+  }
+  for (const k of map.keys()) {
+    if (map.size <= MAX_TRACKED) break;
+    map.delete(k);
+  }
+}
+
+function adminBlocked(ip) {
+  const now = Date.now();
+  return (adminFails.get(ip) || []).filter(t => now - t < RATE_WINDOW_MS).length >= ADMIN_FAIL_MAX;
+}
+
+function adminFailed(ip) {
+  const now = Date.now();
+  const list = (adminFails.get(ip) || []).filter(t => now - t < RATE_WINDOW_MS);
+  list.push(now);
+  adminFails.set(ip, list);
+  trimMap(adminFails, now);
+}
+
+// Confronto a tempo costante: l'hash porta i due valori alla stessa lunghezza.
+function tokenMatches(given) {
+  if (typeof given !== 'string' || !ADMIN_TOKEN) return false;
+  const a = crypto.createHash('sha256').update(given).digest();
+  const b = crypto.createHash('sha256').update(ADMIN_TOKEN).digest();
+  return crypto.timingSafeEqual(a, b);
 }
 
 function clean(value, max) {
@@ -119,8 +150,31 @@ function setCors(req, res) {
 
 function sendJson(res, status, obj) {
   const body = JSON.stringify(obj);
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff' });
   res.end(body);
+}
+
+// Pagine con dati personali: mai in cache, mai nel Referer, mai indicizzate.
+const ADMIN_HEADERS = {
+  'Cache-Control': 'no-store',
+  'Referrer-Policy': 'no-referrer',
+  'X-Content-Type-Options': 'nosniff',
+  'X-Robots-Tag': 'noindex, nofollow',
+};
+
+function adminJson(res, status, obj, extra = {}) {
+  res.writeHead(status, { ...ADMIN_HEADERS, ...extra, 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify(obj));
+}
+
+function adminHtml(res, status, html, extra = {}) {
+  res.writeHead(status, {
+    ...ADMIN_HEADERS,
+    ...extra,
+    'Content-Type': 'text/html; charset=utf-8',
+    'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+  });
+  res.end(html);
 }
 
 function wantsJson(req) {
@@ -141,6 +195,8 @@ function isAllowedRedirect(url) {
 async function sendEmail(record) {
   if (!SMTP_CONFIGURED) return false;
   try {
+    // Caricato solo qui: senza SMTP la libreria non viene nemmeno letta.
+    const { default: nodemailer } = await import('nodemailer');
     const transporter = nodemailer.createTransport({
       host: SMTP_HOST,
       port: SMTP_PORT,
@@ -330,27 +386,32 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && (url.pathname === '/messages' || url.pathname === '/admin')) {
+      const isPage = url.pathname === '/admin';
       if (!ADMIN_TOKEN) {
-        if (url.pathname === '/admin') { res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end('<h1>Admin disattivato</h1><p>Imposta ADMIN_TOKEN nelle variabili d\'ambiente.</p>'); }
-        return sendJson(res, 403, { ok: false, error: 'Lettura messaggi disattivata.' });
+        if (isPage) return adminHtml(res, 403, '<h1>Admin disattivato</h1><p>Imposta ADMIN_TOKEN nelle variabili d\'ambiente.</p>');
+        return adminJson(res, 403, { ok: false, error: 'Lettura messaggi disattivata.' });
+      }
+      const ip = getClientIp(req);
+      if (adminBlocked(ip)) {
+        const retry = { 'Retry-After': String(RATE_WINDOW_MS / 1000) };
+        if (isPage) return adminHtml(res, 429, '<h1>Troppi tentativi</h1><p>Riprova tra 15 minuti.</p>', retry);
+        return adminJson(res, 429, { ok: false, error: 'Troppi tentativi.' }, retry);
       }
       const token = url.searchParams.get('token') || req.headers['x-admin-token'];
-      if (token !== ADMIN_TOKEN) {
-        if (url.pathname === '/admin') { res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end('<h1>Token non valido</h1><p>Apri /admin?token=IL_TUO_ADMIN_TOKEN</p>'); }
-        return sendJson(res, 401, { ok: false, error: 'Token non valido.' });
+      if (!tokenMatches(token)) {
+        adminFailed(ip);
+        if (isPage) return adminHtml(res, 401, '<h1>Token non valido</h1><p>Apri /admin?token=IL_TUO_ADMIN_TOKEN</p>');
+        return adminJson(res, 401, { ok: false, error: 'Token non valido.' });
       }
       const messages = await readMessages();
-      if (url.pathname === '/messages') {
-        return sendJson(res, 200, { ok: true, count: messages.length, messages });
-      }
+      if (!isPage) return adminJson(res, 200, { ok: true, count: messages.length, messages });
       // Pagina admin semplice, leggibile da browser
       const rows = messages.map(m =>
         `<article style="border:1px solid #555;padding:12px;margin:12px 0;">` +
         `<strong>${escapeHtml(m.name)}</strong> &lt;${escapeHtml(m.email)}&gt;<br>` +
         `<small>${escapeHtml(m.createdAt)}</small><p>${escapeHtml(m.message).replace(/\n/g, '<br>')}</p></article>`
       ).join('') || '<p>Nessun messaggio ancora.</p>';
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      return res.end(`<!doctype html><html><head><meta charset="utf-8"><title>Messaggi — mirconegri.com</title></head><body style="background:#111;color:#eee;font-family:monospace;max-width:800px;margin:0 auto;padding:16px;"><h1>Messaggi ricevuti (${messages.length})</h1>${rows}</body></html>`);
+      return adminHtml(res, 200, `<!doctype html><html><head><meta charset="utf-8"><meta name="robots" content="noindex"><title>Messaggi — mirconegri.com</title></head><body style="background:#111;color:#eee;font-family:monospace;max-width:800px;margin:0 auto;padding:16px;"><h1>Messaggi ricevuti (${messages.length})</h1>${rows}</body></html>`);
     }
 
     return sendJson(res, 404, { ok: false, error: 'Not found' });
@@ -366,4 +427,8 @@ server.listen(PORT, HOST, () => {
   console.log(`   Salvataggio locale: attivo -> ${DATA_FILE}`);
   console.log(`   Email (SMTP): ${SMTP_CONFIGURED ? `attiva -> ${EMAIL_TO} via ${SMTP_HOST}:${SMTP_PORT}` : 'disattivata (solo salvataggio locale, nessun account esterno)'}`);
   console.log(`   Telegram: ${TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID ? 'attivo' : 'disattivato (opzionale)'}`);
+  console.log(`   Admin: ${ADMIN_TOKEN ? 'attivo' : 'disattivato (ADMIN_TOKEN vuoto)'}`);
+  if (ADMIN_TOKEN && ADMIN_TOKEN.length < 24) {
+    console.warn('   ATTENZIONE: ADMIN_TOKEN è più corto di 24 caratteri. Usane uno lungo e casuale (es. 32 caratteri esadecimali).');
+  }
 });
