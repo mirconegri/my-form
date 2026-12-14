@@ -24,6 +24,8 @@ import nodemailer from 'nodemailer';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+// Compare in /health: se la vedi, Homedroid sta eseguendo questa versione del file.
+const BUILD = '2026-12-14-minimal-data';
 const PORT = parseInt(process.env.PORT || '3005', 10);
 const HOST = process.env.HOST || '0.0.0.0';
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || 'https://mirconegri.com,https://www.mirconegri.com')
@@ -93,7 +95,6 @@ function clean(value, max) {
   if (typeof value !== 'string') return '';
   return value
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
-    .replace(/<[^>]*>/g, '')
     .trim()
     .slice(0, max);
 }
@@ -235,7 +236,7 @@ async function handleContact(req, res) {
   const jsonMode = wantsJson(req);
 
   if (isRateLimited(ip)) {
-    console.log(`[rate-limit] IP ${ip} bloccato`);
+    console.log('[rate-limit] invio bloccato');
     if (jsonMode) return sendJson(res, 429, { ok: false, error: 'Troppi invii. Riprova tra 15 minuti.' });
     res.writeHead(303, { Location: REDIRECT_ERROR + '&motivo=troppi-invii' });
     return res.end();
@@ -248,8 +249,10 @@ async function handleContact(req, res) {
   const data = parseBody(raw, String(req.headers['content-type'] || ''));
 
   // --- Honeypot: campo nascosto "website". Se compilato = bot ---
-  if (data.website && String(data.website).trim() !== '') {
-    console.log(`[spam] Honeypot compilato da ${ip}:`, String(data.website).slice(0, 80));
+  // Il campo honeypot si chiama "_gotcha" nel form attuale del sito e "website" in form.html: vale uno qualsiasi dei due.
+  const honeypot = String(data.website ?? data._gotcha ?? '').trim();
+  if (honeypot !== '') {
+    console.log('[spam] honeypot compilato, messaggio scartato');
     if (jsonMode) return sendJson(res, 200, { ok: true, id: 'spam' });
     res.writeHead(303, { Location: REDIRECT_SUCCESS });
     return res.end();
@@ -259,12 +262,13 @@ async function handleContact(req, res) {
   const name = clean(data.name ?? data.nome, 100);
   const email = clean(data.email, 254).toLowerCase();
   const message = clean(data.message ?? data.messaggio, 2000);
-  const privacyAccepted = data.privacy === true || data.privacy === 'on' || data.privacy === 'true' || data.privacy === '1';
+  // La casella del consenso si chiama "consent" nel form attuale del sito e "privacy" in form.html: vale una qualsiasi delle due.
+  const privacyAccepted = [data.privacy, data.consent].some((v) => v === true || v === 'on' || v === 'true' || v === '1');
 
   const errors = [];
   if (name.length < 2) errors.push('name');
   if (!isValidEmail(email)) errors.push('email');
-  if (message.length < 10) errors.push('message');
+  if (message.length < 2) errors.push('message');
   if (!privacyAccepted) errors.push('privacy');
 
   if (errors.length > 0) {
@@ -277,8 +281,6 @@ async function handleContact(req, res) {
   const record = {
     id: crypto.randomUUID(),
     createdAt: new Date().toISOString(),
-    ip,
-    userAgent: String(req.headers['user-agent'] || '').slice(0, 200),
     name, email, message,
     privacyAccepted: true,
   };
@@ -296,7 +298,7 @@ async function handleContact(req, res) {
   sendEmail(record).then(ok => { if (ok) console.log('[email] inviata a', EMAIL_TO); }).catch(() => {});
   sendTelegram(record).catch(() => {});
 
-  console.log(`[ok] Messaggio ${record.id} da ${name} <${email}>`);
+  console.log(`[ok] Messaggio ${record.id} salvato`);
 
   if (jsonMode) return sendJson(res, 200, { ok: true, id: record.id });
 
@@ -320,7 +322,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/health')) {
-      return sendJson(res, 200, { ok: true, service: 'contact-backend-mirconegri', time: new Date().toISOString() });
+      return sendJson(res, 200, { ok: true, service: 'contact-backend-mirconegri', build: BUILD, time: new Date().toISOString() });
     }
 
     if (req.method === 'POST' && url.pathname === '/contact') {

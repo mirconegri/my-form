@@ -26,7 +26,8 @@ It runs on an **Android smartphone home server** via [Homedroid](https://homedro
 - **Strict CORS policy:** Rejects cross-origin `POST` requests not originating from configured allowlisted domains.
 - **Honeypot trap:** Silently discards bot submissions that fill out the hidden `website` field while returning a simulated success response.
 - **In-memory rate limiting:** Caps submissions at 5 requests per 15 minutes per IP, reading real client IPs from `CF-Connecting-IP` / `X-Forwarded-For` headers.
-- **Input sanitization & validation:** Strips HTML tags and control characters, enforces field length limits (`name`, `email`, `message`), validates email syntax, and requires explicit privacy policy consent.
+- **Input sanitization & validation:** Strips control characters, enforces field length limits (`name`, `email`, `message`; the message needs at least 2 characters), validates email syntax, and requires explicit privacy policy consent. Text is stored as typed and escaped wherever it is shown (admin page, email, Telegram), so characters like `<` and `>` are kept.
+- **Minimal data:** Each record holds only id, date, name, email, message and the consent flag. IP address and user agent are never stored or logged: the IP is used in memory only for rate limiting and is lost on restart.
 - **Open-redirect protection:** Validates any custom `_redirect` target against `ALLOWED_ORIGINS` before issuing a redirect.
 - **Optional non-blocking notifications:** SMTP email forwarding (via `nodemailer`) and Telegram Bot API alerts as fire-and-forget hooks. With both left unconfigured, the backend works in local-only mode.
 
