@@ -9,6 +9,7 @@ It runs on an **Android smartphone home server** via [Homedroid](https://homedro
 
 ## Table of Contents
 
+- [Preview](#preview)
 - [Features](#features)
 - [Tech Stack](#tech-stack)
 - [Project Structure](#project-structure)
@@ -17,6 +18,14 @@ It runs on an **Android smartphone home server** via [Homedroid](https://homedro
 - [Configuration and Environment](#configuration-and-environment)
 - [Contributing](#contributing)
 - [License](#license)
+
+## Preview
+
+| Admin dashboard (`/admin`) | Terminal session |
+|---|---|
+| ![Admin dashboard listing received messages](images/admin.jpg) | ![Server startup and a test submission](images/terminal.png) |
+
+From a local run with two example submissions.
 
 ## Features
 
@@ -49,6 +58,7 @@ my-form/
 ├── grazie.html      # Fallback confirmation page for non-JS form submissions
 ├── .env.example     # Environment variable template
 ├── data/            # Stored submissions (messages.jsonl)
+├── images/          # README screenshots (admin dashboard, terminal session)
 └── .gitignore       # Excludes node_modules, .env, and stored message logs
 ```
 
