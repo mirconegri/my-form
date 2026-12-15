@@ -17,14 +17,42 @@
 //   GET  /messages?token=ADMIN_TOKEN  -> ultimi 50 messaggi in JSON
 import http from 'node:http';
 import fs from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+// In locale carica .env da solo, così il flusso documentato (cp .env.example .env,
+// poi npm start) funziona davvero. Le variabili già presenti nell'ambiente
+// (es. dashboard Homedroid) hanno la precedenza e non vengono sovrascritte.
+// process.loadEnvFile esiste da Node 20.12: su Node 18 il file si legge a mano.
+function loadDotEnv() {
+  const envPath = path.join(__dirname, '.env');
+  if (typeof process.loadEnvFile === 'function') {
+    try { process.loadEnvFile(envPath); } catch { /* .env assente: si continua senza */ }
+    return;
+  }
+  let text;
+  try { text = readFileSync(envPath, 'utf8'); } catch { return; }
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq === -1) continue;
+    const key = trimmed.slice(0, eq).trim();
+    let value = trimmed.slice(eq + 1).trim();
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+      value = value.slice(1, -1);
+    }
+    if (key && process.env[key] === undefined) process.env[key] = value;
+  }
+}
+loadDotEnv();
+
 // Compare in /health: se la vedi, Homedroid sta eseguendo questa versione del file.
-const BUILD = '2026-12-14-security';
+const BUILD = '2026-12-15-env-loading';
 const PORT = parseInt(process.env.PORT || '3005', 10);
 const HOST = process.env.HOST || '0.0.0.0';
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || 'https://mirconegri.com,https://www.mirconegri.com')
@@ -50,11 +78,11 @@ const TELEGRAM_BOT_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
 const TELEGRAM_CHAT_ID = (process.env.TELEGRAM_CHAT_ID || '').trim();
 
 const ADMIN_TOKEN = (process.env.ADMIN_TOKEN || '').trim();
-// ATTENZIONE redirect: il sito è una single-page, il form sta nella home.
-// /grazie.html NON esiste ancora sul sito: il file grazie.html è incluso
-// in questo zip, caricalo insieme al sito, oppure cambia REDIRECT_SUCCESS_URL
-// in https://mirconegri.com/ se preferisci tornare alla home.
-// /contatti.html non esiste: in caso di errore si torna alla home.
+// Redirect dopo un invio classico (senza JS): il default punta alla
+// grazie.html del sito, che esiste (https://mirconegri.com/grazie.html).
+// Il grazie.html in questa repo è una versione minima autonoma, da servire
+// solo se il sito non ne ha una propria. In caso di errore si torna alla
+// home (il form sta nella home, /contatti.html non esiste).
 const REDIRECT_SUCCESS = process.env.REDIRECT_SUCCESS_URL || 'https://mirconegri.com/grazie.html';
 const REDIRECT_ERROR = process.env.REDIRECT_ERROR_URL || 'https://mirconegri.com/?errore=1';
 
@@ -429,6 +457,6 @@ server.listen(PORT, HOST, () => {
   console.log(`   Telegram: ${TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID ? 'attivo' : 'disattivato (opzionale)'}`);
   console.log(`   Admin: ${ADMIN_TOKEN ? 'attivo' : 'disattivato (ADMIN_TOKEN vuoto)'}`);
   if (ADMIN_TOKEN && ADMIN_TOKEN.length < 24) {
-    console.warn('   ATTENZIONE: ADMIN_TOKEN è più corto di 24 caratteri. Usane uno lungo e casuale (es. 32 caratteri esadecimali).');
+    console.warn('   ATTENZIONE: ADMIN_TOKEN è più corto di 24 caratteri. Usane uno lungo e casuale (es. 64 caratteri esadecimali).');
   }
 });
