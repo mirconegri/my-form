@@ -35,7 +35,7 @@ From a local run with two example submissions.
 - **Strict CORS policy:** Rejects cross-origin `POST` requests not originating from configured allowlisted domains.
 - **Honeypot trap:** Silently discards bot submissions that fill out the hidden `website` or `_gotcha` field while returning a simulated success response.
 - **In-memory rate limiting:** Caps submissions at 5 requests per 15 minutes per IP, reading real client IPs from `CF-Connecting-IP` / `X-Forwarded-For` headers.
-- **Input sanitization & validation:** Strips control characters, enforces field length limits (`name`, `email`, `message`; the message needs at least 2 characters), validates email syntax, and requires explicit privacy policy consent. Text is stored as typed and escaped wherever it is shown (admin page, email, Telegram), so characters like `<` and `>` are kept.
+- **Input sanitization & validation:** Strips control characters, enforces field length limits (`name` at least 2 characters, `message` at least 2 characters on the server; the bundled `form.html` asks for at least 10 characters in the browser), validates email syntax, and requires explicit privacy policy consent. Text is stored as typed and escaped wherever it is shown (admin page, email, Telegram), so characters like `<` and `>` are kept.
 - **Minimal data:** Each record holds only id, date, name, email, message and the consent flag. IP address and user agent are never stored or logged: the IP is used in memory only for rate limiting and is lost on restart.
 - **Protected reading:** `/admin` and `/messages` compare the token in constant time, block an IP after 10 wrong tokens in 15 minutes (HTTP 429), and answer with `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `noindex` and a strict Content-Security-Policy on the page. Tracked IPs are capped at 10,000 so the in-memory maps cannot grow without limit.
 - **Open-redirect protection:** Validates any custom `_redirect` target against `ALLOWED_ORIGINS` before issuing a redirect.
@@ -46,7 +46,7 @@ From a local run with two example submissions.
 - **Language:** JavaScript (ES modules, Node.js >= 18)
 - **Runtime:** Plain Node.js `http` server — no web framework
 - **Storage:** Local newline-delimited JSON (`data/messages.jsonl`)
-- **Optional dependencies:** `nodemailer` 10 (SMTP email notifications only). It is loaded only when SMTP is configured, and it needs Node.js 20 or later; without SMTP, Node.js 18 is enough.
+- **Dependency:** `nodemailer` ^10.6.7 — installed by `npm install` like any other dependency, but loaded at runtime only when SMTP is configured. The optional part is the SMTP notification feature, not the package. nodemailer 10 needs Node.js 20 or later; without SMTP, Node.js 18 is enough.
 
 ## Project Structure
 
@@ -57,9 +57,11 @@ my-form/
 ├── form.html        # Drop-in HTML form + progressive fetch() script for the frontend
 ├── grazie.html      # Fallback confirmation page for non-JS form submissions
 ├── .env.example     # Environment variable template
-├── data/            # Stored submissions (messages.jsonl)
+├── data/            # Stored submissions (messages.jsonl; .gitkeep keeps the folder in Git)
 ├── images/          # README screenshots (admin dashboard, terminal session)
-└── .gitignore       # Excludes node_modules, .env, and stored message logs
+├── CONTRIBUTING.md  # How to contribute
+├── LICENSE          # MIT license
+└── .gitignore       # Excludes node_modules/, .env, and stored messages (data/*.jsonl, data/*.json)
 ```
 
 ## Getting Started
@@ -78,6 +80,8 @@ cp .env.example .env
 npm install
 npm start
 ```
+
+Edit `.env` first (at least `ADMIN_TOKEN`, if you want to read messages at `/admin`). For local runs the server loads `.env` automatically at startup; variables already set in the environment take precedence over the file.
 
 The server starts on `http://localhost:3005`.
 
@@ -98,27 +102,27 @@ Submit a message:
 curl -X POST https://form.mirconegri.com/contact \
   -H 'Content-Type: application/json' \
   -H 'Origin: https://mirconegri.com' \
-  -d '{"name": "Jane Doe", "email": "jane@example.com", "message": "Hello!", "privacy": true}'
+  -d '{"name": "Jane Doe", "email": "jane@example.com", "message": "Hello, I would like to talk about a project.", "privacy": true}'
 ```
 
 ### Self-Hosting Deployment (Homedroid + Cloudflare Tunnel)
 
 1. **Homedroid:** Connect this repository (branch `main`). Set the build command to `npm install` and the start command to `node server.js`, port `3005`, and add the required environment variables in the dashboard. Set `DATA_DIR` to a persistent folder outside the deployment directory so `messages.jsonl` is preserved across redeployments.
 2. **Cloudflare Tunnel:** In Cloudflare Zero Trust → Networks → Tunnels, add a Public Hostname (`form.mirconegri.com`) pointing to the backend on the Homedroid host (port `3005`).
-3. **Frontend integration:** Embed `form.html` into the contact section of the website and serve `grazie.html` as the no-JS fallback.
+3. **Frontend integration:** Embed `form.html` into the contact section of the website. Classic no-JS submissions redirect to `REDIRECT_SUCCESS_URL` (by default the site's own `grazie.html`); the `grazie.html` in this repo is a minimal standalone version to serve only if your site does not have one.
 
 ## Configuration and Environment
 
-Copy `.env.example` to `.env` for local development — never commit `.env` to Git. In Homedroid, set the same variables in the dashboard instead of uploading a `.env` file.
+Copy `.env.example` to `.env` for local development — the server loads it automatically at startup, and variables already set in the environment take precedence over the file. Never commit `.env` to Git. In Homedroid, set the same variables in the dashboard instead of uploading a `.env` file.
 
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
 | `PORT` | No | `3005` | Port the HTTP server listens on |
 | `HOST` | No | `0.0.0.0` | Network interface bind address |
-| `ALLOWED_ORIGINS` | Yes | `https://mirconegri.com,https://www.mirconegri.com` | Comma-separated origins allowed for CORS and redirects |
+| `ALLOWED_ORIGINS` | No | `https://mirconegri.com,https://www.mirconegri.com` | Comma-separated origins allowed for CORS and redirects (set to your own site's origins when self-hosting) |
 | `REDIRECT_SUCCESS_URL` | No | `https://mirconegri.com/grazie.html` | Redirect target after a standard HTML form submission |
 | `REDIRECT_ERROR_URL` | No | `https://mirconegri.com/?errore=1` | Redirect target on validation or rate-limit errors |
-| `ADMIN_TOKEN` | Recommended | *(disabled)* | Secret token required to access `/admin` and `/messages`; when unset, both endpoints return 403. Use at least 24 random characters: the server warns at startup if it is shorter |
+| `ADMIN_TOKEN` | Recommended | *(disabled)* | Secret token required to access `/admin` and `/messages`; when unset, both endpoints return 403. Use at least 24 random characters (for example 64 hex characters from `randomBytes(32)`): the server warns at startup if it is shorter |
 | `DATA_DIR` | No | `./data` | Custom directory for `messages.jsonl` (useful for persistent storage across redeploys) |
 | `SMTP_HOST` | No | *(disabled)* | SMTP server hostname for optional email notifications |
 | `SMTP_PORT` | No | `587` | SMTP port (`465` for SSL, `587` for STARTTLS) |
