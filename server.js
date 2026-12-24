@@ -1,19 +1,4 @@
-// Contact form backend for mirconegri.com \u2014 v3, no Resend, no new accounts.
-// Site fields: name, email, message + privacy checkbox.
-// Default (recommended): local saving only, in data/messages.jsonl.
-//   Read messages from the Homedroid dashboard, or from the /admin page,
-//   or from /messages (JSON), both token-protected.
-// Optional: email via SMTP with a mailbox you already own.
-//   If SMTP_HOST / SMTP_USER / SMTP_PASS are empty, email is disabled
-//   and nothing breaks: the message is simply saved.
-// Optional: Telegram via Bot API (token + chat id only).
-// Endpoints:
-//   GET  /          -> health check
-//   GET  /health    -> health check
-//   POST /contact   -> receives the form (JSON or form-urlencoded)
-//   GET  /admin     -> simple page listing messages (admin token)
-//   GET  /messages  -> latest 50 messages as JSON (admin token)
-//   GET  /telegram/setup -> chat ids seen by the bot (admin token)
+// Self-hosted contact form backend: local saving, anti-spam, Telegram inbox.
 import http from 'node:http';
 import fs from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
@@ -23,11 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-// Loads .env manually (any Node version): first the one in the persistent
-// data directory (DATA_DIR/.env, e.g. /srv/form/data/.env on Homedroid,
-// survives redeploys and bypasses the panel if variables never reach the
-// process), then the one in the project directory. Variables already in
-// the environment win, but an empty panel value must not shadow the file.
+// Load .env from the data dir first, then the project dir; real env wins.
 function loadEnvFile(envPath) {
   let text;
   try { text = readFileSync(envPath, 'utf8'); } catch { return; }
@@ -48,66 +29,56 @@ const EARLY_DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR)
 loadEnvFile(path.join(EARLY_DATA_DIR, '.env'));
 loadEnvFile(path.join(__dirname, '.env'));
 
-// Reads a variable tolerating a lowercase name and quotes around the value,
-// two easy mistakes when pasting into the Homedroid panel.
+// Read an env var, tolerating lowercase names and surrounding quotes.
 function envValue(name) {
   const raw = process.env[name] ?? process.env[name.toLowerCase()] ?? '';
   return raw.trim().replace(/^"(.*)"$/, '$1').replace(/^'(.*)'$/, '$1').trim();
 }
 
-// Shown in /health: if you see it, Homedroid is running this version of the file.
-const BUILD = '2026-12-24-expansion';
+// Build tag shown in /health, so you know what is actually running.
+const BUILD = '2026-12-24-general';
 const PORT = parseInt(process.env.PORT || '3005', 10);
 const HOST = process.env.HOST || '0.0.0.0';
-const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || 'https://mirconegri.com,https://www.mirconegri.com')
+const SITE_NAME = envValue('SITE_NAME') || 'my website';
+const SITE_URL = envValue('SITE_URL');
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || 'http://localhost:3000')
   .split(',').map(s => s.trim()).filter(Boolean);
-// DATA_DIR: ./data inside the project by default. If Homedroid gives you a
-// persistent directory that survives redeploys, set it via env
-// (e.g. DATA_DIR=/data/messages) so messages survive the next deploy.
-// Either way, download a copy of messages.jsonl BEFORE every redeploy.
+// Point DATA_DIR at persistent storage so messages survive redeploys.
 const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(__dirname, 'data');
 const DATA_FILE = path.join(DATA_DIR, 'messages.jsonl');
 
-// --- Email via SMTP (OPTIONAL, a mailbox you already own) ---
+// Optional SMTP email, with a mailbox you already own.
 const SMTP_HOST = (process.env.SMTP_HOST || '').trim();
 const SMTP_PORT = parseInt(process.env.SMTP_PORT || '587', 10);
 const SMTP_USER = (process.env.SMTP_USER || '').trim();
 const SMTP_PASS = (process.env.SMTP_PASS || '').trim();
 const SMTP_FROM = (process.env.SMTP_FROM || SMTP_USER || '').trim();
-const EMAIL_TO = (process.env.EMAIL_TO || 'form@mirconegri.com').trim();
-const SMTP_CONFIGURED = Boolean(SMTP_HOST && SMTP_USER && SMTP_PASS);
+const EMAIL_TO = (process.env.EMAIL_TO || '').trim();
+const SMTP_CONFIGURED = Boolean(SMTP_HOST && SMTP_USER && SMTP_PASS && EMAIL_TO);
 
-// --- Telegram (optional) ---
+// Optional Telegram notifications and bot commands.
 const TELEGRAM_BOT_TOKEN = envValue('TELEGRAM_BOT_TOKEN');
 const TELEGRAM_CHAT_ID = envValue('TELEGRAM_CHAT_ID');
 const TELEGRAM_CONFIGURED = Boolean(TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID);
-// API base overridable only for local tests with a Telegram mock.
+// API base override, only for local tests with a Telegram mock.
 const TELEGRAM_API_BASE = (process.env.TELEGRAM_API_BASE || 'https://api.telegram.org').replace(/\/$/, '');
 
-// Optional generic webhook (Discord/Slack/ntfy/your own endpoint): a JSON
-// POST for every genuine message. The secret, if set, travels in the
-// X-Webhook-Secret header so the receiver can verify the sender.
+// Optional webhook (Discord/Slack/ntfy/yours) for genuine messages.
 const WEBHOOK_URL = envValue('WEBHOOK_URL');
 const WEBHOOK_SECRET = envValue('WEBHOOK_SECRET');
 
-// Optional multi-site mode: one backend, several sites. FORMS is JSON like
-// {"blog":{"origins":["https://blog.example"],"redirectSuccess":"https://blog.example/thanks"}}
-// The form sends a hidden _form field with the key; the record keeps it.
-// Without FORMS everything behaves as the single default site.
+// Optional multi-site mode: FORMS maps a form key to origins/redirects.
 let FORMS = {};
 try { FORMS = JSON.parse(process.env.FORMS || '{}'); } catch { console.error('[config] FORMS is not valid JSON, ignoring it'); }
 const ALL_ORIGINS = [...new Set([...ALLOWED_ORIGINS, ...Object.values(FORMS).flatMap(f => f.origins || [])])];
 
-// Optional daily digest on Telegram, "HH:MM" Europe/Rome. Empty = off.
+// Optional daily Telegram digest, "HH:MM" Europe/Rome.
 const DIGEST_TIME = envValue('DIGEST_TIME');
 
 const ADMIN_TOKEN = (process.env.ADMIN_TOKEN || '').trim();
-// Redirect after a classic (no-JS) submission: the default points to the
-// site's own thank-you page. The thanks.html in this repo is a minimal
-// standalone version, to serve only if your site does not have one.
-// On error the user returns to the home page, where the form lives.
-const REDIRECT_SUCCESS = process.env.REDIRECT_SUCCESS_URL || 'https://mirconegri.com/grazie.html';
-const REDIRECT_ERROR = process.env.REDIRECT_ERROR_URL || 'https://mirconegri.com/?error=1';
+// Redirects for classic no-JS submissions; defaults serve our own /thanks.
+const REDIRECT_SUCCESS = process.env.REDIRECT_SUCCESS_URL || '/thanks';
+const REDIRECT_ERROR = process.env.REDIRECT_ERROR_URL || '/thanks?error=1';
 
 const MAX_BODY = 3 * 1024 * 1024; // 3 MB, room for one attachment
 const MAX_ATTACHMENT = 2 * 1024 * 1024; // 2 MB
@@ -118,8 +89,6 @@ const rateLimit = new Map(); // ip -> [timestamp, ...]
 const ADMIN_FAIL_MAX = 5; // wrong tokens allowed per window per IP
 const adminFails = new Map(); // ip -> [timestamp, ...] of failed attempts only
 const MAX_TRACKED = 10000; // cap on IPs kept in memory (exhaustion guard)
-
-// ---------- Utility ----------
 
 function getClientIp(req) {
   const cfIp = req.headers['cf-connecting-ip'];
@@ -142,7 +111,7 @@ function isRateLimited(ip) {
   return false;
 }
 
-// Drops expired entries; if too many remain, drops the oldest.
+// Drop expired entries, then the oldest if still too many.
 function trimMap(map, now) {
   if (map.size <= 1000) return;
   for (const [k, v] of map) {
@@ -167,7 +136,7 @@ function adminFailed(ip) {
   trimMap(adminFails, now);
 }
 
-// Constant-time comparison: hashing brings both values to the same length.
+// Constant-time token comparison, via equal-length hashes.
 function tokenMatches(given) {
   if (typeof given !== 'string' || !ADMIN_TOKEN) return false;
   const a = crypto.createHash('sha256').update(given).digest();
@@ -207,7 +176,7 @@ function sendJson(res, status, obj) {
   res.end(body);
 }
 
-// Pages with personal data: never cached, never in Referer, never indexed.
+// Personal-data pages: no cache, no Referer, no indexing.
 const ADMIN_HEADERS = {
   'Cache-Control': 'no-store',
   'Referrer-Policy': 'no-referrer',
@@ -244,25 +213,25 @@ function isAllowedRedirect(url) {
   } catch { return false; }
 }
 
-// --- Email via SMTP with your existing mailbox (nodemailer, pure JS, no build step) ---
+// Send the notification email through your own mailbox.
 async function sendEmail(record) {
   if (!SMTP_CONFIGURED) return false;
   try {
-    // Loaded only here: without SMTP the library is never even read.
+    // Load nodemailer lazily, only when SMTP is on.
     const { default: nodemailer } = await import('nodemailer');
     const transporter = nodemailer.createTransport({
       host: SMTP_HOST,
       port: SMTP_PORT,
-      secure: SMTP_PORT === 465, // true only for port 465, false for 587 (STARTTLS)
+      secure: SMTP_PORT === 465,
       auth: { user: SMTP_USER, pass: SMTP_PASS },
     });
     await transporter.sendMail({
       from: SMTP_FROM,
       to: EMAIL_TO,
       replyTo: record.email,
-      subject: `New message from ${record.name} — mirconegri.com`,
+      subject: `New message from ${record.name} — ${SITE_NAME}`,
       text:
-        `New message from mirconegri.com\n\n` +
+        `New message from ${SITE_NAME}\n\n` +
         `Name: ${record.name}\n` +
         `Email: ${record.email}\n` +
         (record.subject ? `Subject: ${record.subject}\n` : '') +
@@ -273,7 +242,7 @@ async function sendEmail(record) {
         `${record.message}\n\n` +
         `---\nReply directly to this email to answer the sender.`,
       html:
-        `<p><strong>New message from mirconegri.com</strong></p>` +
+        `<p><strong>New message from ${escapeHtml(SITE_NAME)}</strong></p>` +
         `<p><strong>Name:</strong> ${escapeHtml(record.name)}<br>` +
         `<strong>Email:</strong> ${escapeHtml(record.email)}<br>` +
         `<strong>Date:</strong> ${escapeHtml(record.createdAt)}</p>` +
@@ -286,19 +255,14 @@ async function sendEmail(record) {
   }
 }
 
-
-// Fetch timeout without AbortSignal.timeout, missing on old Node versions:
-// without it, the Telegram call failed immediately with a 502.
+// Fetch with a timeout that also works on old Node versions.
 function fetchWithTimeout(url, options = {}, ms = 8000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), ms);
   return fetch(url, { ...options, signal: controller.signal }).finally(() => clearTimeout(timer));
 }
 
-// Startup check that the token in the environment really belongs to a bot:
-// a 404 from Telegram means a wrong token in the environment, even if the
-// variables look present. Only the outcome and the bot username reach the
-// logs and /health, never the token.
+// At startup, verify the Telegram token really belongs to a bot.
 const telegramCheck = { tokenValid: null, botUsername: null };
 async function checkTelegramToken() {
   if (!TELEGRAM_BOT_TOKEN) return;
@@ -321,8 +285,7 @@ async function checkTelegramToken() {
   }
 }
 
-// Generic Bot API call: returns the result or null, logs the error without
-// ever writing the token (it sits in the URL, not in the response body).
+// One Bot API call; logs errors, never the token.
 async function telegramApi(method, payload = {}, timeoutMs = 8000) {
   try {
     const resp = await fetchWithTimeout(`${TELEGRAM_API_BASE}/bot${TELEGRAM_BOT_TOKEN}/${method}`, {
@@ -343,7 +306,7 @@ async function telegramApi(method, payload = {}, timeoutMs = 8000) {
 }
 
 function formatRecord(record, { rescued = false } = {}) {
-  return `<b>📬 New message from mirconegri.com</b>${rescued ? ' (rescued from spam)' : ''}\n\n` +
+  return `<b>📬 New message from ${escapeHtml(SITE_NAME)}</b>${rescued ? ' (rescued from spam)' : ''}\n\n` +
     `<b>Name:</b> ${escapeHtml(record.name)}\n` +
     `<b>Email:</b> ${escapeHtml(record.email)}\n` +
     (record.subject ? `<b>Subject:</b> ${escapeHtml(record.subject)}\n` : '') +
@@ -356,8 +319,7 @@ function formatRecord(record, { rescued = false } = {}) {
 function recordKeyboard(record, { read = false } = {}) {
   const row = [];
   if (!read) row.push({ text: 'Mark as read', callback_data: `read:${record.id}` });
-  // Telegram rejects mailto: buttons (BUTTON_URL_INVALID): copy-email is
-  // the working equivalent, and the address in the text stays tappable.
+  // Telegram rejects mailto: buttons, so copy-email it is.
   row.push({ text: 'Copy email', copy_text: { text: record.email } });
   return { inline_keyboard: [row] };
 }
@@ -378,7 +340,6 @@ async function sendTelegram(record, options = {}) {
   return Boolean(sent);
 }
 
-
 async function sendWebhook(record) {
   if (!WEBHOOK_URL) return false;
   try {
@@ -390,7 +351,7 @@ async function sendWebhook(record) {
       },
       body: JSON.stringify({
         event: 'message.created',
-        // content/text make Discord and Slack webhooks work as-is.
+        // content/text make Discord and Slack work as-is.
         content: `New message from ${record.name} <${record.email}>: ${record.message}`,
         text: `New message from ${record.name} <${record.email}>: ${record.message}`,
         record,
@@ -404,11 +365,7 @@ async function sendWebhook(record) {
   }
 }
 
-// Score-based anti-spam filter, tuned on the real spam received in
-// December 2026 (price-probe bots, crypto/news links, Telegram invites,
-// gibberish). Threshold 3: a single link in a genuine message (2 points)
-// still notifies. Spam is saved and marked in /admin but not notified, so
-// a false positive stays readable and nothing is lost.
+// Anti-spam scoring, tuned on real spam; threshold 3, spam never notifies.
 function classifySpam(name, email, message, previous = []) {
   let score = 0;
   const reasons = [];
@@ -451,8 +408,7 @@ function readBody(req) {
   });
 }
 
-// Minimal multipart/form-data parser for one optional file attachment:
-// fields plus at most one file part named "attachment". No dependencies.
+// Minimal multipart parser: fields plus one optional attachment.
 function parseMultipart(buffer, contentType) {
   const match = /boundary=(.+)$/.exec(contentType);
   if (!match) return { fields: {}, file: null };
@@ -506,13 +462,7 @@ async function readMessages() {
   return (await readAllMessages()).slice(-50).reverse();
 }
 
-
-// ---------- Telegram bot commands ----------
-// Persistent state next to the messages: read ids, rescued spam, sent
-// notification ids (for /clear), getUpdates offset. On first creation
-// every existing message starts as read, so /unseen never lists history.
-// The bot answers only the configured TELEGRAM_CHAT_ID: anyone else
-// writing to the bot is ignored.
+// Bot state lives next to the messages; old ones start as read.
 const STATE_FILE = path.join(DATA_DIR, 'telegram-state.json');
 let botState = null;
 let stateWrite = Promise.resolve();
@@ -696,8 +646,7 @@ async function handleBotCallback(callback) {
 
   if (action === 'notspam') {
     if (!botState.notSpamIds.includes(record.id)) botState.notSpamIds.push(record.id);
-    // Rescued from spam = to read: out of the read set even if it was in
-    // the initial baseline, so it shows in /unseen until marked read.
+    // Rescued from spam means unread again, so /unseen shows it.
     botState.readIds = botState.readIds.filter(id => id !== record.id);
     saveBotState();
     await telegramApi('editMessageText', {
@@ -714,8 +663,7 @@ async function handleBotCallback(callback) {
   return answer('Unknown action.');
 }
 
-// getUpdates polling: no new exposed port, the backend calls Telegram.
-// Only the configured chat can give commands or tap buttons.
+// Poll Telegram for commands; only the configured chat is obeyed.
 async function pollTelegram() {
   await telegramApi('deleteWebhook', { drop_pending_updates: false });
   await telegramApi('setMyCommands', {
@@ -762,7 +710,7 @@ async function pollTelegram() {
 
 const isMuted = () => botState.mutedUntil && Date.parse(botState.mutedUntil) > Date.now();
 
-// Daily digest at DIGEST_TIME (Europe/Rome): counts plus unread, once a day.
+// Daily digest: today's counts plus unread, once a day.
 function scheduleDigest() {
   if (!DIGEST_TIME || !TELEGRAM_CONFIGURED) return;
   setInterval(async () => {
@@ -785,7 +733,7 @@ function scheduleDigest() {
   }, 30 * 1000);
 }
 
-// ---------- Handler POST /contact ----------
+// Receive a form submission, save it, notify if genuine.
 
 async function handleContact(req, res) {
   const ip = getClientIp(req);
@@ -813,7 +761,7 @@ async function handleContact(req, res) {
     data = parseBody(rawBuffer.toString('utf8'), contentType);
   }
 
-  // Multi-site: a hidden _form field picks the site configuration.
+  // A hidden _form field picks the site in multi-site mode.
   const formKey = clean(data._form, 50);
   const formConfig = formKey ? FORMS[formKey] : null;
   if (formKey && !formConfig) {
@@ -824,8 +772,7 @@ async function handleContact(req, res) {
   const redirectSuccess = formConfig?.redirectSuccess || REDIRECT_SUCCESS;
   const redirectError = formConfig?.redirectError || REDIRECT_ERROR;
 
-  // --- Honeypot: hidden "website" field. Filled in = bot ---
-  // The honeypot field is "_gotcha" in the site's current form and "website" in form.html: either one counts.
+  // Honeypot filled in means bot: fake success, save nothing.
   const honeypot = String(data.website ?? data._gotcha ?? '').trim();
   if (honeypot !== '') {
     console.log('[spam] honeypot filled, message discarded');
@@ -834,13 +781,13 @@ async function handleContact(req, res) {
     return res.end();
   }
 
-  // --- Validation and sanitization ---
+  // Validate and sanitize every field.
   const name = clean(data.name, 100);
   const email = clean(data.email, 254).toLowerCase();
   const message = clean(data.message, 2000);
   const subject = clean(data.subject, 150);
   const phone = clean(data.phone, 30);
-  // The consent checkbox is "consent" in the site's current form and "privacy" in form.html: either one counts.
+  // Consent checkbox may be named consent or privacy.
   const privacyAccepted = [data.privacy, data.consent].some((v) => v === true || v === 'on' || v === 'true' || v === '1');
 
   const errors = [];
@@ -859,7 +806,7 @@ async function handleContact(req, res) {
 
   const spam = classifySpam(name, email, message, await readMessages());
 
-  // --- Local saving (JSONL: one JSON line per message) ---
+  // Save locally as JSONL, one line per message.
   const record = {
     id: crypto.randomUUID(),
     createdAt: new Date().toISOString(),
@@ -893,8 +840,7 @@ async function handleContact(req, res) {
     return res.end();
   }
 
-  // --- Notifications (fire-and-forget: failures never block the response) ---
-  // Spam stays in /admin but triggers no notification.
+  // Notify fire-and-forget; spam stays silent in /admin.
   if (spam.spam) {
     console.log(`[spam] message saved without notification (score ${spam.score}: ${spam.reasons.join(', ')})`);
   } else {
@@ -928,15 +874,19 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/health')) {
-      return sendJson(res, 200, { ok: true, service: 'contact-backend-mirconegri', build: BUILD, notifications: { telegram: TELEGRAM_CONFIGURED, email: SMTP_CONFIGURED, webhook: Boolean(WEBHOOK_URL) }, forms: Object.keys(FORMS), digest: DIGEST_TIME || null, telegramSetup: { botToken: Boolean(TELEGRAM_BOT_TOKEN), chatId: Boolean(TELEGRAM_CHAT_ID), tokenValid: telegramCheck.tokenValid, botUsername: telegramCheck.botUsername }, time: new Date().toISOString() });
+      return sendJson(res, 200, { ok: true, service: 'my-form', build: BUILD, notifications: { telegram: TELEGRAM_CONFIGURED, email: SMTP_CONFIGURED, webhook: Boolean(WEBHOOK_URL) }, forms: Object.keys(FORMS), digest: DIGEST_TIME || null, telegramSetup: { botToken: Boolean(TELEGRAM_BOT_TOKEN), chatId: Boolean(TELEGRAM_CHAT_ID), tokenValid: telegramCheck.tokenValid, botUsername: telegramCheck.botUsername }, time: new Date().toISOString() });
+    }
+
+    if (req.method === 'GET' && (url.pathname === '/thanks' || url.pathname === '/thanks.html')) {
+      const back = SITE_URL ? `<p><a href="${escapeHtml(SITE_URL)}">← back to ${escapeHtml(SITE_NAME)}</a></p>` : '';
+      return adminHtml(res, 200, `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Message sent — ${escapeHtml(SITE_NAME)}</title><style>body{background:#111;color:#eee;font-family:monospace;max-width:640px;margin:0 auto;padding:48px 16px}a{color:#22c55e}.box{border:1px solid #22c55e;padding:24px;margin-top:24px}</style></head><body><h1>Message sent.</h1><div class="box"><p>Thanks, your message has been received.<br>I will get back to you soon.</p>${back}</div></body></html>`);
     }
 
     if (req.method === 'POST' && url.pathname === '/contact') {
       return await handleContact(req, res);
     }
 
-    // Telegram setup helper: after writing to the bot, shows the chat ids
-    // seen via getUpdates, so no @userinfobot is needed. ADMIN_TOKEN only.
+    // Telegram setup helper: chat ids the bot has seen.
     if (req.method === 'GET' && url.pathname === '/telegram/setup') {
       if (!ADMIN_TOKEN) return adminJson(res, 403, { ok: false, error: 'Set ADMIN_TOKEN first.' });
       const ip = getClientIp(req);
@@ -970,8 +920,7 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    // Guided setup checklist: what is configured, what is missing, and a
-    // one-click Telegram test. Admin token only, same lockout as /admin.
+    // Guided setup checklist, admin token only.
     if (req.method === 'GET' && url.pathname === '/setup') {
       const ip = getClientIp(req);
       if (!ADMIN_TOKEN) return adminHtml(res, 403, '<h1>Setup disabled</h1><p>Set ADMIN_TOKEN in the environment variables first.</p>');
@@ -985,6 +934,7 @@ const server = http.createServer(async (req, res) => {
       const row = (ok, label, hint) => `<li>${ok ? '✅' : '⚠️'} <strong>${label}</strong>${hint ? ' — ' + hint : ''}</li>`;
       const token = encodeURIComponent(url.searchParams.get('token') || '');
       return adminHtml(res, 200, `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>Setup — my-form</title></head><body style="background:#111;color:#eee;font-family:monospace;max-width:800px;margin:0 auto;padding:16px;"><h1>my-form setup</h1><p>Build ${BUILD}</p><ul>` +
+        row(Boolean(process.env.SITE_NAME), 'Site name', escapeHtml(SITE_NAME)) +
         row(dataWritable, 'Data directory writable', escapeHtml(DATA_DIR)) +
         row(true, 'Allowed origins', escapeHtml(ALL_ORIGINS.join(', '))) +
         row(Object.keys(FORMS).length > 0, 'Multi-site forms', Object.keys(FORMS).length ? escapeHtml(Object.keys(FORMS).join(', ')) : 'single site (set FORMS for several)') +
@@ -1007,7 +957,7 @@ const server = http.createServer(async (req, res) => {
       return adminJson(res, sent ? 200 : 502, { ok: Boolean(sent) });
     }
 
-    // Attachment download, admin token only, stored name only (no traversal).
+    // Attachment download, admin token only.
     if (req.method === 'GET' && url.pathname.startsWith('/attachments/')) {
       const ip = getClientIp(req);
       if (!ADMIN_TOKEN || adminBlocked(ip) || !tokenMatches(url.searchParams.get('token') || req.headers['x-admin-token'])) {
@@ -1044,11 +994,7 @@ const server = http.createServer(async (req, res) => {
       }
       const messages = await readMessages();
       if (!isPage) return adminJson(res, 200, { ok: true, count: messages.length, messages: messages.map(m => ({ ...m, spam: isSpam(m), read: isRead(m) })) });
-      // Simple admin page, readable in a browser
-      // The email is written with @ as an HTML entity: in plain text,
-      // Cloudflare email obfuscation replaces it with [email protected]
-      // and its decode script is blocked by this page's CSP, so the
-      // sender address would vanish and could not be contacted.
+      // Admin page; @ as an entity beats Cloudflare obfuscation.
       const rows = messages.map(m => {
         const emailHtml = escapeHtml(m.email).replace(/@/g, '&#64;');
         return `<article style="border:1px solid #555;padding:12px;margin:12px 0;overflow-wrap:anywhere;">` +
@@ -1061,7 +1007,7 @@ const server = http.createServer(async (req, res) => {
           (m.attachment ? `Attachment: <a href="/attachments/${encodeURIComponent(m.attachment.storedName)}?token=${encodeURIComponent(url.searchParams.get('token') || '')}" style="color:#8ab4f8;">${escapeHtml(m.attachment.filename)}</a> (${m.attachment.size} bytes)<br>` : '') +
           `<small>${escapeHtml(m.createdAt)}</small><p>${escapeHtml(m.message).replace(/\n/g, '<br>')}</p></article>`;
       }).join('') || '<p>No messages yet.</p>';
-      return adminHtml(res, 200, `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>Messages — mirconegri.com</title></head><body style="background:#111;color:#eee;font-family:monospace;max-width:800px;margin:0 auto;padding:16px;"><h1>Received messages (${messages.length})</h1>${rows}</body></html>`);
+      return adminHtml(res, 200, `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>Messages — ${escapeHtml(SITE_NAME)}</title></head><body style="background:#111;color:#eee;font-family:monospace;max-width:800px;margin:0 auto;padding:16px;"><h1>Received messages (${messages.length})</h1>${rows}</body></html>`);
     }
 
     return sendJson(res, 404, { ok: false, error: 'Not found' });

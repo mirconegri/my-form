@@ -1,13 +1,8 @@
 <?php
 /**
  * Plugin Name: my-form contact form
- * Description: [my_form] shortcode posting to your self-hosted my-form backend.
+ * Description: [my_form] shortcode posting to your my-form backend.
  * Version: 1.0.0
- *
- * Install: copy this file to wp-content/plugins/my-form-shortcode.php and
- * activate it, then put [my_form] in any page. Replace form.example.com
- * with your my-form deployment and add your site origin to ALLOWED_ORIGINS
- * on the backend.
  */
 
 if (!defined('ABSPATH')) {
@@ -24,7 +19,7 @@ add_shortcode('my_form', function () {
       <p><label>Message <textarea name="message" required minlength="10" maxlength="2000" rows="6"></textarea></label></p>
       <p><label>Attachment <input name="attachment" type="file" accept=".pdf,.png,.jpg,.jpeg,.txt"></label></p>
 
-      <!-- Anti-bot honeypot: do not remove, do not make visible. -->
+      <!-- Honeypot: bots fill it in, humans never see it. -->
       <div style="position:absolute;left:-9999px;" aria-hidden="true">
         <label>Leave this field empty <input name="website" tabindex="-1" autocomplete="off"></label>
       </div>

@@ -3,9 +3,9 @@
 [![Node.js](https://img.shields.io/badge/Node.js-18%2B-339933?style=for-the-badge&logo=node.js&logoColor=white)](https://nodejs.org/)
 [![License](https://img.shields.io/badge/License-MIT-green?style=for-the-badge)](LICENSE)
 
-A lightweight, self-hosted contact form backend: a **Formspree alternative** with built-in anti-spam and a Telegram inbox, no database and no SaaS account. Built for the contact form on [mirconegri.com](https://mirconegri.com), usable for any static site.
+A lightweight, self-hosted contact form backend: a **Formspree alternative** with built-in anti-spam and a Telegram inbox, no database and no SaaS account. Built for one static site, usable for any of them: everything personal is an environment variable, nothing is hardcoded.
 
-It runs anywhere Node.js runs: a VPS, a home server, a Raspberry Pi, or — as in production here — an **Android smartphone home server** via [Homedroid](https://homedroid.seltiv.com/), exposed securely over HTTPS at [form.mirconegri.com](https://form.mirconegri.com) using **Cloudflare Tunnel**, with no router port forwarding. Submissions are saved locally by default; email and Telegram notifications are optional. If you are replacing a third-party form service and do not want to start from zero, this is the whole thing: one Node.js file, a JSONL message store, and a bot that tells you when someone writes.
+It runs anywhere Node.js runs: a VPS, a home server, a Raspberry Pi, or an old Android phone behind a Cloudflare Tunnel, with no router port forwarding. Submissions are saved locally by default; email and Telegram notifications are optional. If you are replacing a third-party form service and do not want to start from zero, this is the whole thing: one Node.js file, a JSONL message store, and a bot that tells you when someone writes.
 
 ## Table of Contents
 
@@ -121,16 +121,16 @@ The server starts on `http://localhost:3005`.
 Submit a message:
 
 ```bash
-curl -X POST https://form.mirconegri.com/contact \
+curl -X POST https://form.example.com/contact \
   -H 'Content-Type: application/json' \
-  -H 'Origin: https://mirconegri.com' \
+  -H 'Origin: https://example.com' \
   -d '{"name": "Jane Doe", "email": "jane@example.com", "message": "Hello, I would like to talk about a project.", "privacy": true}'
 ```
 
 ### Self-Hosting Deployment (Homedroid + Cloudflare Tunnel)
 
 1. **Homedroid:** Connect this repository (branch `main`). Set the build command to `npm install` and the start command to `node server.js`, port `3005`, and add the required environment variables in the dashboard. Set `DATA_DIR` to a persistent folder outside the deployment directory so `messages.jsonl` is preserved across redeployments.
-2. **Cloudflare Tunnel:** In Cloudflare Zero Trust → Networks → Tunnels, add a Public Hostname (`form.mirconegri.com`) pointing to the backend on the Homedroid host (port `3005`).
+2. **Cloudflare Tunnel:** In Cloudflare Zero Trust → Networks → Tunnels, add a Public Hostname (for example `form.example.com`) pointing to the backend host (port `3005`).
 3. **Frontend integration:** Embed `form.html` into the contact section of the website. Classic no-JS submissions redirect to `REDIRECT_SUCCESS_URL` (by default the site's own thank-you page); the `thanks.html` in this repo is a minimal standalone version to serve only if your site does not have one.
 
 ## Configuration and Environment
@@ -141,9 +141,11 @@ Copy `.env.example` to `.env` for local development — the server loads it auto
 | --- | --- | --- | --- |
 | `PORT` | No | `3005` | Port the HTTP server listens on |
 | `HOST` | No | `0.0.0.0` | Network interface bind address |
-| `ALLOWED_ORIGINS` | No | `https://mirconegri.com,https://www.mirconegri.com` | Comma-separated origins allowed for CORS and redirects (set to your own site's origins when self-hosting) |
-| `REDIRECT_SUCCESS_URL` | No | `https://mirconegri.com/grazie.html` (the site's thank-you page) | Redirect target after a standard HTML form submission |
-| `REDIRECT_ERROR_URL` | No | `https://mirconegri.com/?error=1` | Redirect target on validation or rate-limit errors |
+| `SITE_NAME` | No | `my website` | Your site name, shown in notifications and the admin page |
+| `SITE_URL` | No | — | Your site URL, linked from the thank-you page |
+| `ALLOWED_ORIGINS` | No | `http://localhost:3000` | Comma-separated origins allowed for CORS and redirects: set your site's origins |
+| `REDIRECT_SUCCESS_URL` | No | `/thanks` (served by the backend) | Redirect target after a standard HTML form submission |
+| `REDIRECT_ERROR_URL` | No | `/thanks?error=1` | Redirect target on validation or rate-limit errors |
 | `ADMIN_TOKEN` | Recommended | *(disabled)* | Secret token required to access `/admin` and `/messages`; when unset, both endpoints return 403. Use at least 24 random characters (for example 64 hex characters from `randomBytes(32)`): the server warns at startup if it is shorter |
 | `DATA_DIR` | No | `./data` | Custom directory for `messages.jsonl` (useful for persistent storage across redeploys) |
 | `SMTP_HOST` | No | *(disabled)* | SMTP server hostname for optional email notifications |
@@ -151,7 +153,7 @@ Copy `.env.example` to `.env` for local development — the server loads it auto
 | `SMTP_USER` | No | — | SMTP authentication username |
 | `SMTP_PASS` | No | — | SMTP authentication password / app password |
 | `SMTP_FROM` | No | `SMTP_USER` | Sender email address |
-| `EMAIL_TO` | No | `form@mirconegri.com` | Recipient email address |
+| `EMAIL_TO` | No | — | Recipient email address |
 | `TELEGRAM_BOT_TOKEN` | No | *(disabled)* | Optional Telegram Bot API token |
 | `TELEGRAM_CHAT_ID` | No | *(disabled)* | Optional Telegram target chat ID |
 | `WEBHOOK_URL` | No | *(disabled)* | Optional generic webhook URL notified for every genuine message |
@@ -164,10 +166,14 @@ Copy `.env.example` to `.env` for local development — the server loads it auto
 1. On Telegram, open [@BotFather](https://t.me/BotFather), send `/newbot`, choose a name and username, and copy the bot token.
 2. Set `TELEGRAM_BOT_TOKEN` in the Homedroid dashboard (never in Git or chat) and redeploy/restart.
 3. Open your new bot on Telegram, press **Start** and send it any message.
-4. Open `https://form.mirconegri.com/telegram/setup?token=<ADMIN_TOKEN>`: it lists the chat ID the bot saw. Set it as `TELEGRAM_CHAT_ID` on Homedroid and restart.
-5. Check `https://form.mirconegri.com/health`: `notifications.telegram` must be `true`. Spam-scored submissions are saved but not notified. If it stays `false`, `telegramSetup` in the same response and the startup log name the missing variable. At startup the backend also calls Telegram `getMe` with the configured token and logs `[telegram] token valid, bot @username` or `token NOT valid`: a present but mistyped token (truncated, stray characters, a `bot` prefix) shows up there and as `telegramSetup.tokenValid: false` instead of failing silently on the first submission. Variable names are read case-insensitively and surrounding quotes are stripped. If the hosting panel does not pass the variables to the process, put them in a `.env` file inside the persistent data directory instead (`DATA_DIR/.env`, for example `/srv/form/data/.env` on Homedroid): it is read at startup, survives redeploys, and empty panel values do not shadow it.
+4. Open `https://your-backend.example/telegram/setup?token=<ADMIN_TOKEN>`: it lists the chat ID the bot saw. Set it as `TELEGRAM_CHAT_ID` and restart.
+5. Check `https://your-backend.example/health`: `notifications.telegram` must be `true`. Spam-scored submissions are saved but not notified. If it stays `false`, `telegramSetup` in the same response and the startup log name the missing variable. At startup the backend also calls Telegram `getMe` with the configured token and logs `[telegram] token valid, bot @username` or `token NOT valid`: a present but mistyped token (truncated, stray characters, a `bot` prefix) shows up there and as `telegramSetup.tokenValid: false` instead of failing silently on the first submission. Variable names are read case-insensitively and surrounding quotes are stripped. If the hosting panel does not pass the variables to the process, put them in a `.env` file inside the persistent data directory instead (`DATA_DIR/.env`, for example `/srv/form/data/.env` on Homedroid): it is read at startup, survives redeploys, and empty panel values do not shadow it.
 
-Note on SMTP: a receive-only forwarding alias (for example Cloudflare Email Routing, which is what `form@mirconegri.com` is) has no mailbox and cannot be `SMTP_USER`. Use a real mailbox you own (for example Gmail with an app password) as the sender and keep the alias only as `EMAIL_TO`.
+Note on SMTP: a receive-only forwarding alias (for example a Cloudflare Email Routing address) has no mailbox and cannot be `SMTP_USER`. Use a real mailbox you own (for example Gmail with an app password) as the sender and keep the alias only as `EMAIL_TO`.
+
+## The author's deployment
+
+my-form was written to replace Formspree on [mirconegri.com](https://mirconegri.com), and that is still its production home: an Android smartphone home server via [Homedroid](https://homedroid.seltiv.com/), exposed at `form.mirconegri.com` through a Cloudflare Tunnel, with Telegram notifications to the author's bot. Nothing about that setup is hardcoded: the same code, with different environment variables, is the whole product.
 
 ## Contributing
 

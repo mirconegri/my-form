@@ -1,6 +1,4 @@
-{{/* Hugo shortcode: save as layouts/shortcodes/contact-form.html and use
-     {{< contact-form >}} in a page. Replace form.example.com with your
-     my-form deployment, and add your site origin to ALLOWED_ORIGINS. */}}
+{{/* Hugo shortcode: save in layouts/shortcodes/, use {{< contact-form >}}. */}}
 <form id="contact-form" action="https://form.example.com/contact" method="POST" enctype="multipart/form-data">
   <label>Name <input name="name" required minlength="2" maxlength="100" autocomplete="name"></label>
   <label>Email <input name="email" type="email" required maxlength="254" autocomplete="email"></label>
@@ -8,7 +6,7 @@
   <label>Message <textarea name="message" required minlength="10" maxlength="2000" rows="6"></textarea></label>
   <label>Attachment <input name="attachment" type="file" accept=".pdf,.png,.jpg,.jpeg,.txt"></label>
 
-  <!-- Anti-bot honeypot: do not remove, do not make visible. -->
+  <!-- Honeypot: bots fill it in, humans never see it. -->
   <div style="position:absolute;left:-9999px;" aria-hidden="true">
     <label>Leave this field empty <input name="website" tabindex="-1" autocomplete="off"></label>
   </div>

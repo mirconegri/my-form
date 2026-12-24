@@ -1,6 +1,5 @@
 ---
-// Replace form.example.com with your my-form deployment, and add your
-// site origin to ALLOWED_ORIGINS on the backend.
+// Point ACTION at your backend; allow your origin in ALLOWED_ORIGINS.
 const ACTION = 'https://form.example.com/contact';
 ---
 
@@ -11,7 +10,7 @@ const ACTION = 'https://form.example.com/contact';
   <label>Message <textarea name="message" required minlength="10" maxlength="2000" rows="6"></textarea></label>
   <label>Attachment <input name="attachment" type="file" accept=".pdf,.png,.jpg,.jpeg,.txt" /></label>
 
-  <!-- Anti-bot honeypot: do not remove, do not make visible. -->
+  <!-- Honeypot: bots fill it in, humans never see it. -->
   <div style="position:absolute;left:-9999px;" aria-hidden="true">
     <label>Leave this field empty <input name="website" tabindex="-1" autocomplete="off" /></label>
   </div>

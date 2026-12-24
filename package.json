@@ -1,7 +1,7 @@
 {
-  "name": "contact-backend-mirconegri",
-  "version": "3.4.0",
-  "description": "Lightweight contact form backend for mirconegri.com - local saving, optional SMTP email with an existing mailbox, no Resend",
+  "name": "my-form",
+  "version": "3.5.0",
+  "description": "Self-hosted contact form backend with anti-spam and a Telegram inbox - local saving, no database, no SaaS account",
   "main": "server.js",
   "type": "module",
   "scripts": {
