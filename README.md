@@ -41,6 +41,7 @@ From a local run with two example submissions.
 - **Protected reading:** `/admin` and `/messages` compare the token in constant time, block an IP after 5 wrong tokens in 15 minutes (HTTP 429), and answer with `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `noindex` and a strict Content-Security-Policy on the page. Tracked IPs are capped at 10,000 so the in-memory maps cannot grow without limit.
 - **Open-redirect protection:** Validates any custom `_redirect` target against `ALLOWED_ORIGINS` before issuing a redirect.
 - **Optional non-blocking notifications:** SMTP email forwarding (via `nodemailer`) and Telegram Bot API alerts as fire-and-forget hooks. With both left unconfigured, the backend works in local-only mode.
+- **Telegram inbox commands:** When Telegram is configured, each notification carries **Segna come letto** (mark as read) and **Copia email** (copy email) buttons — Telegram rejects `mailto:` buttons, so copying is the working equivalent, and the address in the text stays tappable. The backend polls `getUpdates` (no new exposed port) and answers only the configured `TELEGRAM_CHAT_ID`: `/unseen` lists genuine unread messages, `/spam` lists the latest discarded ones with a **Non è spam** rescue button that re-notifies them as genuine, `/stats` counts today / 7 days / total, `/state` reports build, uptime and counts, `/clear` deletes already-read notification messages from the chat (records stay on disk; Telegram cannot delete messages older than 48 hours), `/restart` exits the process so the host supervisor restarts it and the bot confirms when it is back, `/help` lists the commands. Read/rescued state, notification message IDs and the polling offset persist in `telegram-state.json` inside the data directory; messages already present when that file is first created start as read.
 
 ## Tech Stack
 
@@ -96,7 +97,7 @@ The server starts on `http://localhost:3005`.
 | `POST` | `/contact` | CORS / Public | Accepts form submissions (`JSON` or `form-urlencoded`) |
 | `GET` | `/admin?token=<TOKEN>` | `ADMIN_TOKEN` | Renders an HTML view of received messages |
 | `GET` | `/messages?token=<TOKEN>` | `ADMIN_TOKEN` | Returns the latest 50 messages as JSON |
-| `GET` | `/telegram/setup?token=<TOKEN>` | `ADMIN_TOKEN` | Lists the chat IDs the Telegram bot has seen, to fill `TELEGRAM_CHAT_ID` without a third-party bot |
+| `GET` | `/telegram/setup?token=<TOKEN>` | `ADMIN_TOKEN` | Lists the chat IDs the Telegram bot has seen, to fill `TELEGRAM_CHAT_ID` without a third-party bot; once Telegram is configured it only reports that, because command polling owns `getUpdates` |
 
 Submit a message:
 

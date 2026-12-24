@@ -59,7 +59,7 @@ function envValue(name) {
 }
 
 // Compare in /health: se la vedi, Homedroid sta eseguendo questa versione del file.
-const BUILD = '2026-12-24-telegram-token-check';
+const BUILD = '2026-12-24-telegram-commands';
 const PORT = parseInt(process.env.PORT || '3005', 10);
 const HOST = process.env.HOST || '0.0.0.0';
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || 'https://mirconegri.com,https://www.mirconegri.com')
@@ -84,6 +84,8 @@ const SMTP_CONFIGURED = Boolean(SMTP_HOST && SMTP_USER && SMTP_PASS);
 const TELEGRAM_BOT_TOKEN = envValue('TELEGRAM_BOT_TOKEN');
 const TELEGRAM_CHAT_ID = envValue('TELEGRAM_CHAT_ID');
 const TELEGRAM_CONFIGURED = Boolean(TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID);
+// Base API sovrascrivibile solo per i test locali con un mock di Telegram.
+const TELEGRAM_API_BASE = (process.env.TELEGRAM_API_BASE || 'https://api.telegram.org').replace(/\/$/, '');
 
 const ADMIN_TOKEN = (process.env.ADMIN_TOKEN || '').trim();
 // Redirect dopo un invio classico (senza JS): il default punta alla
@@ -284,7 +286,7 @@ async function checkTelegramToken() {
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 8000);
-    const response = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getMe`, { signal: controller.signal })
+    const response = await fetch(`${TELEGRAM_API_BASE}/bot${TELEGRAM_BOT_TOKEN}/getMe`, { signal: controller.signal })
       .finally(() => clearTimeout(timer));
     const data = await response.json().catch(() => null);
     if (response.ok && data && data.ok && data.result) {
@@ -300,25 +302,57 @@ async function checkTelegramToken() {
   }
 }
 
-async function sendTelegram(record) {
-  if (!TELEGRAM_CONFIGURED) return false;
+// Chiamata generica alla Bot API: restituisce il result o null, logga l'errore
+// senza mai scrivere il token (sta nell'URL, non nel corpo della risposta).
+async function telegramApi(method, payload = {}, timeoutMs = 8000) {
   try {
-    const text =
-      `<b>📬 Nuovo messaggio da mirconegri.com</b>\n\n` +
-      `<b>Name:</b> ${escapeHtml(record.name)}\n` +
-      `<b>Email:</b> ${escapeHtml(record.email)}\n\n` +
-      `${escapeHtml(record.message)}`;
-    const resp = await fetchWithTimeout(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
+    const resp = await fetchWithTimeout(`${TELEGRAM_API_BASE}/bot${TELEGRAM_BOT_TOKEN}/${method}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chat_id: TELEGRAM_CHAT_ID, text, parse_mode: 'HTML', disable_web_page_preview: true }),
-    });
-    if (!resp.ok) console.error('[telegram] HTTP', resp.status, await resp.text().catch(() => ''));
-    return resp.ok;
+      body: JSON.stringify(payload),
+    }, timeoutMs);
+    const data = await resp.json().catch(() => null);
+    if (!resp.ok || !data?.ok) {
+      console.error(`[telegram] ${method} HTTP ${resp.status}`, data?.description || '');
+      return null;
+    }
+    return data.result;
   } catch (err) {
-    console.error('[telegram] errore:', err.message);
-    return false;
+    console.error(`[telegram] ${method} errore:`, err.message);
+    return null;
   }
+}
+
+function formatRecord(record, { rescued = false } = {}) {
+  return `<b>📬 Nuovo messaggio da mirconegri.com</b>${rescued ? ' (recuperato dallo spam)' : ''}\n\n` +
+    `<b>Name:</b> ${escapeHtml(record.name)}\n` +
+    `<b>Email:</b> ${escapeHtml(record.email)}\n\n` +
+    `${escapeHtml(record.message)}`;
+}
+
+function recordKeyboard(record, { read = false } = {}) {
+  const row = [];
+  if (!read) row.push({ text: 'Segna come letto', callback_data: `read:${record.id}` });
+  // Telegram rifiuta i pulsanti mailto: (BUTTON_URL_INVALID): copia email
+  // è l'equivalente che funziona, e l'indirizzo nel testo resta toccabile.
+  row.push({ text: 'Copia email', copy_text: { text: record.email } });
+  return { inline_keyboard: [row] };
+}
+
+async function sendTelegram(record, options = {}) {
+  if (!TELEGRAM_CONFIGURED) return false;
+  const sent = await telegramApi('sendMessage', {
+    chat_id: TELEGRAM_CHAT_ID,
+    text: formatRecord(record, options),
+    parse_mode: 'HTML',
+    disable_web_page_preview: true,
+    reply_markup: recordKeyboard(record),
+  });
+  if (sent?.message_id && botState) {
+    botState.notificationMessageIds[record.id] = sent.message_id;
+    saveBotState();
+  }
+  return Boolean(sent);
 }
 
 
@@ -379,13 +413,252 @@ function parseBody(raw, contentType) {
   return obj;
 }
 
-async function readMessages() {
+async function readAllMessages() {
   try {
     const content = await fs.readFile(DATA_FILE, 'utf8');
     if (!content.trim()) return [];
-    return content.trim().split('\n').reverse().slice(0, 50).map(l => JSON.parse(l));
+    return content.trim().split('\n').map(l => JSON.parse(l));
   } catch {
     return [];
+  }
+}
+
+async function readMessages() {
+  return (await readAllMessages()).slice(-50).reverse();
+}
+
+
+// ---------- Comandi del bot Telegram ----------
+// Stato persistente accanto ai messaggi: letti, spam recuperati, ID delle
+// notifiche inviate (per /clear), offset di getUpdates. Alla prima
+// creazione tutti i messaggi già presenti partono come letti, così
+// /unseen non elenca lo storico. Il bot risponde solo al TELEGRAM_CHAT_ID
+// configurato: chiunque altro scriva al bot viene ignorato.
+const STATE_FILE = path.join(DATA_DIR, 'telegram-state.json');
+let botState = null;
+let stateWrite = Promise.resolve();
+
+async function loadBotState() {
+  try {
+    botState = JSON.parse(await fs.readFile(STATE_FILE, 'utf8'));
+  } catch {
+    botState = {
+      readIds: (await readAllMessages()).map(m => m.id),
+      notSpamIds: [],
+      notificationMessageIds: {},
+      updateOffset: 0,
+      restartRequestedAt: null,
+    };
+    saveBotState();
+  }
+  botState.readIds ||= [];
+  botState.notSpamIds ||= [];
+  botState.notificationMessageIds ||= {};
+  botState.updateOffset ||= 0;
+}
+
+function saveBotState() {
+  const snapshot = JSON.stringify(botState, null, 2);
+  stateWrite = stateWrite.then(async () => {
+    await fs.mkdir(DATA_DIR, { recursive: true });
+    await fs.writeFile(STATE_FILE + '.tmp', snapshot, 'utf8');
+    await fs.rename(STATE_FILE + '.tmp', STATE_FILE);
+  }).catch(err => console.error('[telegram] salvataggio stato fallito:', err.message));
+  return stateWrite;
+}
+
+const isRead = (m) => botState.readIds.includes(m.id);
+const isSpam = (m) => Boolean(m.spam) && !botState.notSpamIds.includes(m.id);
+
+async function sendBotMessage(text, replyMarkup) {
+  return telegramApi('sendMessage', {
+    chat_id: TELEGRAM_CHAT_ID,
+    text,
+    parse_mode: 'HTML',
+    disable_web_page_preview: true,
+    ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+  });
+}
+
+const HELP_TEXT =
+  '<b>Comandi</b>\n' +
+  '/unseen — messaggi veri non ancora letti\n' +
+  '/spam — ultimi messaggi scartati dall\'anti-spam\n' +
+  '/stats — conteggi oggi, 7 giorni, totale\n' +
+  '/state — stato del backend\n' +
+  '/clear — elimina dalla chat le notifiche già lette\n' +
+  '/restart — riavvia il backend (Homedroid deve riavviarlo)\n' +
+  '/help — questo elenco\n\n' +
+  'Sotto ogni notifica: <b>Segna come letto</b> e <b>Copia email</b>.';
+
+function romeDate(iso) {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Rome' }).format(new Date(iso));
+}
+
+async function handleBotCommand(rawText) {
+  const command = rawText.trim().split(/\s+/)[0].split('@')[0].toLowerCase();
+  const messages = await readAllMessages();
+  const genuine = messages.filter(m => !isSpam(m));
+  const spam = messages.filter(isSpam);
+  const unseen = genuine.filter(m => !isRead(m));
+
+  if (command === '/help' || command === '/start') return sendBotMessage(HELP_TEXT);
+
+  if (command === '/unseen') {
+    if (!unseen.length) return sendBotMessage('Nessun messaggio non letto.');
+    const shown = unseen.slice(-10);
+    if (unseen.length > shown.length) {
+      await sendBotMessage(`${unseen.length} messaggi non letti, ti mostro gli ultimi ${shown.length}.`);
+    }
+    for (const record of shown) await sendTelegram(record);
+    return;
+  }
+
+  if (command === '/spam') {
+    if (!spam.length) return sendBotMessage('Nessun messaggio nello spam.');
+    const shown = spam.slice(-10);
+    await sendBotMessage(`Ultimi ${shown.length} messaggi scartati dall'anti-spam (totale ${spam.length}). Se uno è vero, premi Non è spam.`);
+    for (const record of shown) {
+      await sendBotMessage(
+        `<b>🚫 Spam</b> (${escapeHtml((record.spamReasons || []).join(', ') || 'punteggio ' + record.spamScore)})\n\n` +
+        `<b>Name:</b> ${escapeHtml(record.name)}\n<b>Email:</b> ${escapeHtml(record.email)}\n\n${escapeHtml(record.message)}`,
+        { inline_keyboard: [[{ text: 'Non è spam', callback_data: `notspam:${record.id}` }]] },
+      );
+    }
+    return;
+  }
+
+  if (command === '/stats') {
+    const today = romeDate(new Date().toISOString());
+    const weekAgo = Date.now() - 7 * 24 * 3600 * 1000;
+    const count = (list, fn) => list.filter(fn).length;
+    return sendBotMessage(
+      '<b>Statistiche form</b>\n' +
+      `Oggi: ${count(genuine, m => romeDate(m.createdAt) === today)} veri, ${count(spam, m => romeDate(m.createdAt) === today)} spam\n` +
+      `Ultimi 7 giorni: ${count(genuine, m => Date.parse(m.createdAt) >= weekAgo)} veri, ${count(spam, m => Date.parse(m.createdAt) >= weekAgo)} spam\n` +
+      `Totale: ${genuine.length} veri, ${spam.length} spam\n` +
+      `Non letti: ${unseen.length}`,
+    );
+  }
+
+  if (command === '/state' || command === '/stato') {
+    const last = messages[messages.length - 1];
+    const uptimeMin = Math.floor(process.uptime() / 60);
+    return sendBotMessage(
+      '<b>Stato backend</b>\n' +
+      `Build: ${BUILD}\n` +
+      `Attivo da: ${uptimeMin} minuti\n` +
+      `Bot: @${telegramCheck.botUsername || '?'} (token ${telegramCheck.tokenValid ? 'valido' : 'da verificare'})\n` +
+      `Messaggi: ${genuine.length} veri, ${spam.length} spam, ${unseen.length} non letti\n` +
+      `Ultimo messaggio: ${last ? escapeHtml(last.createdAt) : 'nessuno'}`,
+    );
+  }
+
+  if (command === '/clear') {
+    let deleted = 0;
+    for (const [recordId, messageId] of Object.entries(botState.notificationMessageIds)) {
+      if (!botState.readIds.includes(recordId)) continue;
+      const ok = await telegramApi('deleteMessage', { chat_id: TELEGRAM_CHAT_ID, message_id: messageId });
+      if (ok) { deleted += 1; delete botState.notificationMessageIds[recordId]; }
+    }
+    saveBotState();
+    return sendBotMessage(deleted
+      ? `Eliminate ${deleted} notifiche già lette. I messaggi restano salvati su Homedroid.`
+      : 'Nessuna notifica letta da eliminare (Telegram non cancella i messaggi più vecchi di 48 ore).');
+  }
+
+  if (command === '/restart') {
+    botState.restartRequestedAt = new Date().toISOString();
+    await saveBotState();
+    await sendBotMessage('Riavvio il backend. Se Homedroid lo riavvia, ti scrivo appena torna su.');
+    console.log('[telegram] riavvio richiesto da comando /restart');
+    setTimeout(() => process.exit(0), 500);
+    return;
+  }
+
+  return sendBotMessage('Comando non riconosciuto.\n\n' + HELP_TEXT);
+}
+
+async function handleBotCallback(callback) {
+  const [action, recordId] = String(callback.data || '').split(':');
+  const record = (await readAllMessages()).find(m => m.id === recordId);
+  const answer = (text) => telegramApi('answerCallbackQuery', { callback_query_id: callback.id, text });
+  if (!record) return answer('Messaggio non trovato.');
+
+  if (action === 'read') {
+    if (!isRead(record)) { botState.readIds.push(record.id); saveBotState(); }
+    await telegramApi('editMessageText', {
+      chat_id: TELEGRAM_CHAT_ID,
+      message_id: callback.message.message_id,
+      text: formatRecord(record) + '\n\n✅ Letto',
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+      reply_markup: recordKeyboard(record, { read: true }),
+    });
+    return answer('Segnato come letto.');
+  }
+
+  if (action === 'notspam') {
+    if (!botState.notSpamIds.includes(record.id)) botState.notSpamIds.push(record.id);
+    // Recuperato dallo spam = da leggere: fuori dai letti anche se era
+    // nella baseline iniziale, così compare in /unseen finché non lo segni.
+    botState.readIds = botState.readIds.filter(id => id !== record.id);
+    saveBotState();
+    await telegramApi('editMessageText', {
+      chat_id: TELEGRAM_CHAT_ID,
+      message_id: callback.message.message_id,
+      text: `<b>🚫 Spam recuperato</b>\n\n<b>Name:</b> ${escapeHtml(record.name)}\n<b>Email:</b> ${escapeHtml(record.email)}\n\n${escapeHtml(record.message)}\n\n✅ Spostato tra i messaggi veri.`,
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+    });
+    await sendTelegram(record, { rescued: true });
+    return answer('Recuperato: te lo rinotifico come messaggio vero.');
+  }
+
+  return answer('Azione non riconosciuta.');
+}
+
+// Polling getUpdates: nessuna porta nuova esposta, il backend chiama
+// Telegram. Solo la chat configurata può dare comandi o premere pulsanti.
+async function pollTelegram() {
+  await telegramApi('deleteWebhook', { drop_pending_updates: false });
+  await telegramApi('setMyCommands', {
+    commands: [
+      { command: 'unseen', description: 'Messaggi veri non ancora letti' },
+      { command: 'spam', description: 'Ultimi messaggi scartati dall\'anti-spam' },
+      { command: 'stats', description: 'Conteggi oggi, 7 giorni, totale' },
+      { command: 'state', description: 'Stato del backend' },
+      { command: 'clear', description: 'Elimina dalla chat le notifiche già lette' },
+      { command: 'restart', description: 'Riavvia il backend' },
+      { command: 'help', description: 'Elenco comandi' },
+    ],
+  });
+  console.log('[telegram] comandi attivi: /unseen /spam /stats /state /clear /restart /help');
+  for (;;) {
+    const updates = await telegramApi('getUpdates', {
+      offset: botState.updateOffset,
+      timeout: 25,
+      allowed_updates: ['message', 'callback_query'],
+    }, 35000);
+    if (!updates) {
+      await new Promise(r => setTimeout(r, 10000));
+      continue;
+    }
+    for (const update of updates) {
+      botState.updateOffset = update.update_id + 1;
+      saveBotState();
+      try {
+        const message = update.message;
+        const callback = update.callback_query;
+        if (message?.text && String(message.chat.id) === String(TELEGRAM_CHAT_ID)) {
+          await handleBotCommand(message.text);
+        } else if (callback && String(callback.message?.chat.id) === String(TELEGRAM_CHAT_ID)) {
+          await handleBotCallback(callback);
+        }
+      } catch (err) {
+        console.error('[telegram] gestione comando fallita:', err.message);
+      }
+    }
   }
 }
 
@@ -510,8 +783,9 @@ const server = http.createServer(async (req, res) => {
         return adminJson(res, 401, { ok: false, error: 'Token non valido.' });
       }
       if (!TELEGRAM_BOT_TOKEN) return adminJson(res, 400, { ok: false, error: 'TELEGRAM_BOT_TOKEN non impostato su Homedroid.' });
+      if (TELEGRAM_CONFIGURED) return adminJson(res, 200, { ok: true, telegramConfigured: true, botUsername: telegramCheck.botUsername, next: 'Telegram già configurato: il polling dei comandi usa getUpdates, questa pagina serve solo prima di impostare TELEGRAM_CHAT_ID.' });
       try {
-        const resp = await fetchWithTimeout(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getUpdates`);
+        const resp = await fetchWithTimeout(`${TELEGRAM_API_BASE}/bot${TELEGRAM_BOT_TOKEN}/getUpdates`);
         const body = await resp.json().catch(() => ({}));
         if (!resp.ok || !body.ok) return adminJson(res, 502, { ok: false, error: 'Telegram ha rifiutato la richiesta: token del bot valido?' });
         const chats = new Map();
@@ -552,7 +826,7 @@ const server = http.createServer(async (req, res) => {
         return adminJson(res, 401, { ok: false, error: 'Token non valido.' });
       }
       const messages = await readMessages();
-      if (!isPage) return adminJson(res, 200, { ok: true, count: messages.length, messages });
+      if (!isPage) return adminJson(res, 200, { ok: true, count: messages.length, messages: messages.map(m => ({ ...m, spam: isSpam(m), read: isRead(m) })) });
       // Pagina admin semplice, leggibile da browser
       // L'email va scritta con @ come entità HTML: in chiaro, l'offuscamento
       // email di Cloudflare la sostituisce con [email protected] e lo script
@@ -562,7 +836,7 @@ const server = http.createServer(async (req, res) => {
         const emailHtml = escapeHtml(m.email).replace(/@/g, '&#64;');
         return `<article style="border:1px solid #555;padding:12px;margin:12px 0;overflow-wrap:anywhere;">` +
           `<strong>${escapeHtml(m.name)}</strong>` +
-          (m.spam ? ` <strong>[SPAM${Array.isArray(m.spamReasons) && m.spamReasons.length ? ': ' + escapeHtml(m.spamReasons.join(', ')) : ''}]</strong>` : '') + `<br>` +
+          (isSpam(m) ? ` <strong>[SPAM${Array.isArray(m.spamReasons) && m.spamReasons.length ? ': ' + escapeHtml(m.spamReasons.join(', ')) : ''}]</strong>` : (isRead(m) ? '' : ' <strong>[NON LETTO]</strong>')) + `<br>` +
           `Email: <a href="mailto:${emailHtml}" style="color:#8ab4f8;">${emailHtml}</a><br>` +
           `<small>${escapeHtml(m.createdAt)}</small><p>${escapeHtml(m.message).replace(/\n/g, '<br>')}</p></article>`;
       }).join('') || '<p>Nessun messaggio ancora.</p>';
@@ -576,6 +850,8 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+await loadBotState();
+
 server.listen(PORT, HOST, () => {
   console.log(`✅ Contact backend in ascolto su http://${HOST}:${PORT}`);
   console.log(`   Origini consentite: ${ALLOWED_ORIGINS.join(', ')}`);
@@ -584,6 +860,14 @@ server.listen(PORT, HOST, () => {
   console.log(`   Telegram: ${TELEGRAM_CONFIGURED ? 'attivo' : `disattivato (manca ${[!TELEGRAM_BOT_TOKEN && 'TELEGRAM_BOT_TOKEN', !TELEGRAM_CHAT_ID && 'TELEGRAM_CHAT_ID'].filter(Boolean).join(' e ')})`}`);
   console.log(`   Admin: ${ADMIN_TOKEN ? 'attivo' : 'disattivato (ADMIN_TOKEN vuoto)'}`);
   checkTelegramToken();
+  if (TELEGRAM_CONFIGURED) {
+    pollTelegram().catch(err => console.error('[telegram] polling fermato:', err.message));
+    if (botState.restartRequestedAt && Date.now() - Date.parse(botState.restartRequestedAt) < 10 * 60 * 1000) {
+      botState.restartRequestedAt = null;
+      saveBotState();
+      sendBotMessage(`✅ Backend riavviato. Build ${BUILD}.`).catch(() => {});
+    }
+  }
   if (ADMIN_TOKEN && ADMIN_TOKEN.length < 24) {
     console.warn('   ATTENZIONE: ADMIN_TOKEN è più corto di 24 caratteri. Usane uno lungo e casuale (es. 64 caratteri esadecimali).');
   }
