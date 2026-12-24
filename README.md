@@ -92,7 +92,7 @@ The server starts on `http://localhost:3005`.
 
 | Method | Endpoint | Auth | Description |
 | --- | --- | --- | --- |
-| `GET` | `/` or `/health` | Public | Health check returning service status, build, whether Telegram/email notifications are configured (booleans only, no secrets) and UTC timestamp |
+| `GET` | `/` or `/health` | Public | Health check returning service status, build, whether Telegram/email notifications are configured and which Telegram variable is present (`telegramSetup.botToken` / `chatId`, booleans only, no secrets) and UTC timestamp |
 | `POST` | `/contact` | CORS / Public | Accepts form submissions (`JSON` or `form-urlencoded`) |
 | `GET` | `/admin?token=<TOKEN>` | `ADMIN_TOKEN` | Renders an HTML view of received messages |
 | `GET` | `/messages?token=<TOKEN>` | `ADMIN_TOKEN` | Returns the latest 50 messages as JSON |
@@ -141,7 +141,7 @@ Copy `.env.example` to `.env` for local development — the server loads it auto
 2. Set `TELEGRAM_BOT_TOKEN` in the Homedroid dashboard (never in Git or chat) and redeploy/restart.
 3. Open your new bot on Telegram, press **Start** and send it any message.
 4. Open `https://form.mirconegri.com/telegram/setup?token=<ADMIN_TOKEN>`: it lists the chat ID the bot saw. Set it as `TELEGRAM_CHAT_ID` on Homedroid and restart.
-5. Check `https://form.mirconegri.com/health`: `notifications.telegram` must be `true`. Spam-scored submissions are saved but not notified.
+5. Check `https://form.mirconegri.com/health`: `notifications.telegram` must be `true`. Spam-scored submissions are saved but not notified. If it stays `false`, `telegramSetup` in the same response and the startup log name the missing variable. Variable names are read case-insensitively and surrounding quotes are stripped. If the hosting panel does not pass the variables to the process, put them in a `.env` file inside the persistent data directory instead (`DATA_DIR/.env`, for example `/srv/form/data/.env` on Homedroid): it is read at startup, survives redeploys, and empty panel values do not shadow it.
 
 Note on SMTP: a receive-only forwarding alias (for example Cloudflare Email Routing, which is what `form@mirconegri.com` is) has no mailbox and cannot be `SMTP_USER`. Use a real mailbox you own (for example Gmail with an app password) as the sender and keep the alias only as `EMAIL_TO`.
 

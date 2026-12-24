@@ -25,16 +25,13 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-// In locale carica .env da solo, così il flusso documentato (cp .env.example .env,
-// poi npm start) funziona davvero. Le variabili già presenti nell'ambiente
-// (es. dashboard Homedroid) hanno la precedenza e non vengono sovrascritte.
-// process.loadEnvFile esiste da Node 20.12: su Node 18 il file si legge a mano.
-function loadDotEnv() {
-  const envPath = path.join(__dirname, '.env');
-  if (typeof process.loadEnvFile === 'function') {
-    try { process.loadEnvFile(envPath); } catch { /* .env assente: si continua senza */ }
-    return;
-  }
+// Carica .env a mano (qualsiasi versione di Node): prima quello nella
+// cartella dati persistente (DATA_DIR/.env, es. /srv/form/data/.env su
+// Homedroid, sopravvive ai redeploy e bypassa il pannello se le variabili
+// non arrivano al processo), poi quello nella cartella del progetto.
+// Le variabili già presenti nell'ambiente vincono, ma un valore vuoto
+// impostato dal pannello non deve nascondere quello buono del file.
+function loadEnvFile(envPath) {
   let text;
   try { text = readFileSync(envPath, 'utf8'); } catch { return; }
   for (const line of text.split(/\r?\n/)) {
@@ -47,13 +44,22 @@ function loadDotEnv() {
     if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
       value = value.slice(1, -1);
     }
-    if (key && process.env[key] === undefined) process.env[key] = value;
+    if (key && (process.env[key] === undefined || process.env[key].trim() === '')) process.env[key] = value;
   }
 }
-loadDotEnv();
+const EARLY_DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(__dirname, 'data');
+loadEnvFile(path.join(EARLY_DATA_DIR, '.env'));
+loadEnvFile(path.join(__dirname, '.env'));
+
+// Legge una variabile tollerando nome minuscolo e virgolette attorno al valore,
+// due errori facili da fare incollando nel pannello di Homedroid.
+function envValue(name) {
+  const raw = process.env[name] ?? process.env[name.toLowerCase()] ?? '';
+  return raw.trim().replace(/^"(.*)"$/, '$1').replace(/^'(.*)'$/, '$1').trim();
+}
 
 // Compare in /health: se la vedi, Homedroid sta eseguendo questa versione del file.
-const BUILD = '2026-12-24-telegram-antispam';
+const BUILD = '2026-12-24-telegram-env-diagnostics';
 const PORT = parseInt(process.env.PORT || '3005', 10);
 const HOST = process.env.HOST || '0.0.0.0';
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || 'https://mirconegri.com,https://www.mirconegri.com')
@@ -75,8 +81,8 @@ const EMAIL_TO = (process.env.EMAIL_TO || 'form@mirconegri.com').trim();
 const SMTP_CONFIGURED = Boolean(SMTP_HOST && SMTP_USER && SMTP_PASS);
 
 // --- Telegram (opzionale) ---
-const TELEGRAM_BOT_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
-const TELEGRAM_CHAT_ID = (process.env.TELEGRAM_CHAT_ID || '').trim();
+const TELEGRAM_BOT_TOKEN = envValue('TELEGRAM_BOT_TOKEN');
+const TELEGRAM_CHAT_ID = envValue('TELEGRAM_CHAT_ID');
 const TELEGRAM_CONFIGURED = Boolean(TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID);
 
 const ADMIN_TOKEN = (process.env.ADMIN_TOKEN || '').trim();
@@ -259,6 +265,15 @@ async function sendEmail(record) {
   }
 }
 
+
+// Timeout per fetch senza AbortSignal.timeout, che manca su Node vecchi:
+// senza questo, la chiamata a Telegram falliva subito con un 502.
+function fetchWithTimeout(url, options = {}, ms = 8000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ms);
+  return fetch(url, { ...options, signal: controller.signal }).finally(() => clearTimeout(timer));
+}
+
 async function sendTelegram(record) {
   if (!TELEGRAM_CONFIGURED) return false;
   try {
@@ -267,11 +282,10 @@ async function sendTelegram(record) {
       `<b>Name:</b> ${escapeHtml(record.name)}\n` +
       `<b>Email:</b> ${escapeHtml(record.email)}\n\n` +
       `${escapeHtml(record.message)}`;
-    const resp = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
+    const resp = await fetchWithTimeout(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ chat_id: TELEGRAM_CHAT_ID, text, parse_mode: 'HTML', disable_web_page_preview: true }),
-      signal: AbortSignal.timeout(8000),
     });
     if (!resp.ok) console.error('[telegram] HTTP', resp.status, await resp.text().catch(() => ''));
     return resp.ok;
@@ -452,7 +466,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/health')) {
-      return sendJson(res, 200, { ok: true, service: 'contact-backend-mirconegri', build: BUILD, notifications: { telegram: TELEGRAM_CONFIGURED, email: SMTP_CONFIGURED }, time: new Date().toISOString() });
+      return sendJson(res, 200, { ok: true, service: 'contact-backend-mirconegri', build: BUILD, notifications: { telegram: TELEGRAM_CONFIGURED, email: SMTP_CONFIGURED }, telegramSetup: { botToken: Boolean(TELEGRAM_BOT_TOKEN), chatId: Boolean(TELEGRAM_CHAT_ID) }, time: new Date().toISOString() });
     }
 
     if (req.method === 'POST' && url.pathname === '/contact') {
@@ -471,7 +485,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (!TELEGRAM_BOT_TOKEN) return adminJson(res, 400, { ok: false, error: 'TELEGRAM_BOT_TOKEN non impostato su Homedroid.' });
       try {
-        const resp = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getUpdates`, { signal: AbortSignal.timeout(8000) });
+        const resp = await fetchWithTimeout(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getUpdates`);
         const body = await resp.json().catch(() => ({}));
         if (!resp.ok || !body.ok) return adminJson(res, 502, { ok: false, error: 'Telegram ha rifiutato la richiesta: token del bot valido?' });
         const chats = new Map();
@@ -487,8 +501,9 @@ const server = http.createServer(async (req, res) => {
             ? 'Metti il tuo id in TELEGRAM_CHAT_ID su Homedroid e riavvia il deployment.'
             : 'Nessuna chat vista: apri il bot su Telegram, premi Avvia, scrivigli un messaggio e ricarica questa pagina.',
         });
-      } catch {
-        return adminJson(res, 502, { ok: false, error: 'Telegram non raggiungibile da Homedroid.' });
+      } catch (err) {
+        const code = /^[A-Z_]+$/.test(err?.cause?.code || '') ? ` (${err.cause.code})` : '';
+        return adminJson(res, 502, { ok: false, error: `Telegram non raggiungibile da Homedroid${code}.` });
       }
     }
 
@@ -534,7 +549,7 @@ server.listen(PORT, HOST, () => {
   console.log(`   Origini consentite: ${ALLOWED_ORIGINS.join(', ')}`);
   console.log(`   Salvataggio locale: attivo -> ${DATA_FILE}`);
   console.log(`   Email (SMTP): ${SMTP_CONFIGURED ? `attiva -> ${EMAIL_TO} via ${SMTP_HOST}:${SMTP_PORT}` : 'disattivata (solo salvataggio locale, nessun account esterno)'}`);
-  console.log(`   Telegram: ${TELEGRAM_CONFIGURED ? 'attivo' : 'disattivato (opzionale)'}`);
+  console.log(`   Telegram: ${TELEGRAM_CONFIGURED ? 'attivo' : `disattivato (manca ${[!TELEGRAM_BOT_TOKEN && 'TELEGRAM_BOT_TOKEN', !TELEGRAM_CHAT_ID && 'TELEGRAM_CHAT_ID'].filter(Boolean).join(' e ')})`}`);
   console.log(`   Admin: ${ADMIN_TOKEN ? 'attivo' : 'disattivato (ADMIN_TOKEN vuoto)'}`);
   if (ADMIN_TOKEN && ADMIN_TOKEN.length < 24) {
     console.warn('   ATTENZIONE: ADMIN_TOKEN è più corto di 24 caratteri. Usane uno lungo e casuale (es. 64 caratteri esadecimali).');
