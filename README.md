@@ -34,9 +34,10 @@ From a local run with two example submissions.
 - **Built-in admin dashboard & API:** Token-authenticated HTML viewer (`/admin`) and JSON endpoint (`/messages`) to inspect the latest 50 submissions from any browser.
 - **Strict CORS policy:** Rejects cross-origin `POST` requests not originating from configured allowlisted domains.
 - **Honeypot trap:** Silently discards bot submissions that fill out the hidden `website` or `_gotcha` field while returning a simulated success response.
+- **Spam scoring:** Each submission gets a spam score (links, earning promises, bot price probes, messaging-app solicitations, gibberish, exact duplicates, repeat short senders). At score 3 or more the message is still saved and marked `[SPAM: reasons]` in `/admin`, but no email or Telegram notification is sent, so a false positive is never lost. A single link in a genuine message (2 points) still notifies.
 - **In-memory rate limiting:** Caps submissions at 5 requests per 15 minutes per IP, reading real client IPs from `CF-Connecting-IP` / `X-Forwarded-For` headers.
 - **Input sanitization & validation:** Strips control characters, enforces field length limits (`name` at least 2 characters, `message` at least 2 characters on the server; the bundled `form.html` asks for at least 10 characters in the browser), validates email syntax, and requires explicit privacy policy consent. Text is stored as typed and escaped wherever it is shown (admin page, email, Telegram), so characters like `<` and `>` are kept.
-- **Minimal data:** Each record holds only id, date, name, email, message and the consent flag. IP address and user agent are never stored or logged: the IP is used in memory only for rate limiting and is lost on restart.
+- **Minimal data:** Each record holds only id, date, name, email, message, the consent flag and the spam verdict (flag, score and reasons). IP address and user agent are never stored or logged: the IP is used in memory only for rate limiting and is lost on restart.
 - **Protected reading:** `/admin` and `/messages` compare the token in constant time, block an IP after 10 wrong tokens in 15 minutes (HTTP 429), and answer with `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `noindex` and a strict Content-Security-Policy on the page. Tracked IPs are capped at 10,000 so the in-memory maps cannot grow without limit.
 - **Open-redirect protection:** Validates any custom `_redirect` target against `ALLOWED_ORIGINS` before issuing a redirect.
 - **Optional non-blocking notifications:** SMTP email forwarding (via `nodemailer`) and Telegram Bot API alerts as fire-and-forget hooks. With both left unconfigured, the backend works in local-only mode.
@@ -91,10 +92,11 @@ The server starts on `http://localhost:3005`.
 
 | Method | Endpoint | Auth | Description |
 | --- | --- | --- | --- |
-| `GET` | `/` or `/health` | Public | Health check returning service status and UTC timestamp |
+| `GET` | `/` or `/health` | Public | Health check returning service status, build, whether Telegram/email notifications are configured (booleans only, no secrets) and UTC timestamp |
 | `POST` | `/contact` | CORS / Public | Accepts form submissions (`JSON` or `form-urlencoded`) |
 | `GET` | `/admin?token=<TOKEN>` | `ADMIN_TOKEN` | Renders an HTML view of received messages |
 | `GET` | `/messages?token=<TOKEN>` | `ADMIN_TOKEN` | Returns the latest 50 messages as JSON |
+| `GET` | `/telegram/setup?token=<TOKEN>` | `ADMIN_TOKEN` | Lists the chat IDs the Telegram bot has seen, to fill `TELEGRAM_CHAT_ID` without a third-party bot |
 
 Submit a message:
 
@@ -132,6 +134,16 @@ Copy `.env.example` to `.env` for local development — the server loads it auto
 | `EMAIL_TO` | No | `form@mirconegri.com` | Recipient email address |
 | `TELEGRAM_BOT_TOKEN` | No | *(disabled)* | Optional Telegram Bot API token |
 | `TELEGRAM_CHAT_ID` | No | *(disabled)* | Optional Telegram target chat ID |
+
+### Telegram notifications
+
+1. On Telegram, open [@BotFather](https://t.me/BotFather), send `/newbot`, choose a name and username, and copy the bot token.
+2. Set `TELEGRAM_BOT_TOKEN` in the Homedroid dashboard (never in Git or chat) and redeploy/restart.
+3. Open your new bot on Telegram, press **Start** and send it any message.
+4. Open `https://form.mirconegri.com/telegram/setup?token=<ADMIN_TOKEN>`: it lists the chat ID the bot saw. Set it as `TELEGRAM_CHAT_ID` on Homedroid and restart.
+5. Check `https://form.mirconegri.com/health`: `notifications.telegram` must be `true`. Spam-scored submissions are saved but not notified.
+
+Note on SMTP: a receive-only forwarding alias (for example Cloudflare Email Routing, which is what `form@mirconegri.com` is) has no mailbox and cannot be `SMTP_USER`. Use a real mailbox you own (for example Gmail with an app password) as the sender and keep the alias only as `EMAIL_TO`.
 
 ## Contributing
 

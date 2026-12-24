@@ -15,6 +15,7 @@
 //   POST /contact   -> riceve il form (JSON o form-urlencoded)
 //   GET  /admin?token=ADMIN_TOKEN     -> pagina semplice con i messaggi
 //   GET  /messages?token=ADMIN_TOKEN  -> ultimi 50 messaggi in JSON
+//   GET  /telegram/setup?token=ADMIN_TOKEN -> chat id visti dal bot (setup notifiche)
 import http from 'node:http';
 import fs from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
@@ -52,7 +53,7 @@ function loadDotEnv() {
 loadDotEnv();
 
 // Compare in /health: se la vedi, Homedroid sta eseguendo questa versione del file.
-const BUILD = '2026-12-15-env-loading';
+const BUILD = '2026-12-24-telegram-antispam';
 const PORT = parseInt(process.env.PORT || '3005', 10);
 const HOST = process.env.HOST || '0.0.0.0';
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || 'https://mirconegri.com,https://www.mirconegri.com')
@@ -76,6 +77,7 @@ const SMTP_CONFIGURED = Boolean(SMTP_HOST && SMTP_USER && SMTP_PASS);
 // --- Telegram (opzionale) ---
 const TELEGRAM_BOT_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
 const TELEGRAM_CHAT_ID = (process.env.TELEGRAM_CHAT_ID || '').trim();
+const TELEGRAM_CONFIGURED = Boolean(TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID);
 
 const ADMIN_TOKEN = (process.env.ADMIN_TOKEN || '').trim();
 // Redirect dopo un invio classico (senza JS): il default punta alla
@@ -258,7 +260,7 @@ async function sendEmail(record) {
 }
 
 async function sendTelegram(record) {
-  if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) return false;
+  if (!TELEGRAM_CONFIGURED) return false;
   try {
     const text =
       `<b>📬 Nuovo messaggio da mirconegri.com</b>\n\n` +
@@ -277,6 +279,40 @@ async function sendTelegram(record) {
     console.error('[telegram] errore:', err.message);
     return false;
   }
+}
+
+
+// Filtro anti-spam a punteggio, tarato sullo spam reale ricevuto a dicembre 2026
+// (bot "prezzo?", link crypto/news, inviti su Telegram, testo senza senso).
+// Soglia 3: un solo link in un messaggio vero (2 punti) fa comunque partire
+// la notifica. Lo spam viene salvato e marcato in /admin, ma non notificato,
+// così un falso positivo resta leggibile e non si perde niente.
+function classifySpam(name, email, message, previous = []) {
+  let score = 0;
+  const reasons = [];
+  const add = (points, reason) => { score += points; reasons.push(reason); };
+
+  const links = message.match(/https?:\/\/|www\.|\b[a-z0-9-]+\.(?:com|net|org|io|link|ph|me|ru|xyz|top|site|online)\b/gi) || [];
+  if (links.length > 0) add(2, 'link nel messaggio');
+  if (links.length >= 3) add(1, 'molti link');
+  if (/https?:|www\./i.test(name)) add(3, 'link nel nome');
+  if (/telegram|whatsapp/i.test(name)) add(3, 'nome da bot di messaggistica');
+  if (/(?:message|contact|write|text)\s+me\s+on\s+(?:telegram|whatsapp)/i.test(message)) add(2, 'invito a scrivere fuori dal form');
+  if (/(?:earn|make|guadagna\w*)[^.]{0,40}(?:\$|€|money|soldi)|(?:\$|€)\s?[\d.,]+[^.]{0,40}(?:per month|al mese|per day|al giorno)/i.test(message)) add(3, 'promessa di guadagno');
+  if (/(?:know|tell me|what(?:'s| is))[^.]{0,25}(?:your|the)\s+price|vestri pretium|ფასი/i.test(message)) add(3, 'sondaggio prezzo da bot');
+  const words = message.split(/\s+/).filter(Boolean);
+  if (words.length === 1 && message.length >= 8) {
+    const letters = message.replace(/[^a-zà-ÿ]/gi, '');
+    const vowels = (letters.match(/[aeiouàèéìòù]/gi) || []).length;
+    if (letters.length >= 8 && vowels / letters.length < 0.25) add(3, 'testo senza senso');
+  }
+  const normalized = message.toLowerCase().replace(/\s+/g, ' ');
+  if (previous.some(m => String(m.message || '').toLowerCase().replace(/\s+/g, ' ') === normalized)) {
+    add(3, 'messaggio identico già ricevuto');
+  } else if (message.length < 80 && previous.filter(m => m.email === email).length >= 2) {
+    add(2, 'mittente ripetuto con messaggi brevi');
+  }
+  return { spam: score >= 3, score, reasons };
 }
 
 function readBody(req) {
@@ -361,12 +397,17 @@ async function handleContact(req, res) {
     return res.end();
   }
 
+  const spam = classifySpam(name, email, message, await readMessages());
+
   // --- Salvataggio locale (JSONL: una riga JSON per messaggio) ---
   const record = {
     id: crypto.randomUUID(),
     createdAt: new Date().toISOString(),
     name, email, message,
     privacyAccepted: true,
+    spam: spam.spam,
+    spamScore: spam.score,
+    spamReasons: spam.reasons,
   };
   try {
     await fs.mkdir(DATA_DIR, { recursive: true });
@@ -379,8 +420,13 @@ async function handleContact(req, res) {
   }
 
   // --- Notifiche (fire-and-forget: non bloccano la risposta se falliscono) ---
-  sendEmail(record).then(ok => { if (ok) console.log('[email] inviata a', EMAIL_TO); }).catch(() => {});
-  sendTelegram(record).catch(() => {});
+  // Lo spam resta in /admin ma non fa partire nessuna notifica.
+  if (spam.spam) {
+    console.log(`[spam] messaggio salvato senza notifica (punteggio ${spam.score}: ${spam.reasons.join(', ')})`);
+  } else {
+    sendEmail(record).then(ok => { if (ok) console.log('[email] inviata a', EMAIL_TO); }).catch(() => {});
+    sendTelegram(record).then(ok => { if (ok) console.log('[telegram] notifica inviata'); }).catch(() => {});
+  }
 
   console.log(`[ok] Messaggio ${record.id} salvato`);
 
@@ -406,11 +452,44 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/health')) {
-      return sendJson(res, 200, { ok: true, service: 'contact-backend-mirconegri', build: BUILD, time: new Date().toISOString() });
+      return sendJson(res, 200, { ok: true, service: 'contact-backend-mirconegri', build: BUILD, notifications: { telegram: TELEGRAM_CONFIGURED, email: SMTP_CONFIGURED }, time: new Date().toISOString() });
     }
 
     if (req.method === 'POST' && url.pathname === '/contact') {
       return await handleContact(req, res);
+    }
+
+    // Aiuto setup Telegram: dopo aver scritto al bot, mostra i chat id visti
+    // da getUpdates, così non serve @userinfobot. Solo con ADMIN_TOKEN.
+    if (req.method === 'GET' && url.pathname === '/telegram/setup') {
+      if (!ADMIN_TOKEN) return adminJson(res, 403, { ok: false, error: 'Imposta prima ADMIN_TOKEN.' });
+      const ip = getClientIp(req);
+      if (adminBlocked(ip)) return adminJson(res, 429, { ok: false, error: 'Troppi tentativi.' }, { 'Retry-After': String(RATE_WINDOW_MS / 1000) });
+      if (!tokenMatches(url.searchParams.get('token') || req.headers['x-admin-token'])) {
+        adminFailed(ip);
+        return adminJson(res, 401, { ok: false, error: 'Token non valido.' });
+      }
+      if (!TELEGRAM_BOT_TOKEN) return adminJson(res, 400, { ok: false, error: 'TELEGRAM_BOT_TOKEN non impostato su Homedroid.' });
+      try {
+        const resp = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getUpdates`, { signal: AbortSignal.timeout(8000) });
+        const body = await resp.json().catch(() => ({}));
+        if (!resp.ok || !body.ok) return adminJson(res, 502, { ok: false, error: 'Telegram ha rifiutato la richiesta: token del bot valido?' });
+        const chats = new Map();
+        for (const update of body.result || []) {
+          const chat = update.message?.chat || update.edited_message?.chat;
+          if (chat) chats.set(chat.id, { id: chat.id, type: chat.type, username: chat.username || null, firstName: chat.first_name || null });
+        }
+        return adminJson(res, 200, {
+          ok: true,
+          telegramConfigured: TELEGRAM_CONFIGURED,
+          chats: [...chats.values()],
+          next: chats.size
+            ? 'Metti il tuo id in TELEGRAM_CHAT_ID su Homedroid e riavvia il deployment.'
+            : 'Nessuna chat vista: apri il bot su Telegram, premi Avvia, scrivigli un messaggio e ricarica questa pagina.',
+        });
+      } catch {
+        return adminJson(res, 502, { ok: false, error: 'Telegram non raggiungibile da Homedroid.' });
+      }
     }
 
     if (req.method === 'GET' && (url.pathname === '/messages' || url.pathname === '/admin')) {
@@ -436,7 +515,8 @@ const server = http.createServer(async (req, res) => {
       // Pagina admin semplice, leggibile da browser
       const rows = messages.map(m =>
         `<article style="border:1px solid #555;padding:12px;margin:12px 0;">` +
-        `<strong>${escapeHtml(m.name)}</strong> &lt;${escapeHtml(m.email)}&gt;<br>` +
+        `<strong>${escapeHtml(m.name)}</strong> &lt;${escapeHtml(m.email)}&gt;` +
+        (m.spam ? ` <strong>[SPAM${Array.isArray(m.spamReasons) && m.spamReasons.length ? ': ' + escapeHtml(m.spamReasons.join(', ')) : ''}]</strong>` : '') + `<br>` +
         `<small>${escapeHtml(m.createdAt)}</small><p>${escapeHtml(m.message).replace(/\n/g, '<br>')}</p></article>`
       ).join('') || '<p>Nessun messaggio ancora.</p>';
       return adminHtml(res, 200, `<!doctype html><html><head><meta charset="utf-8"><meta name="robots" content="noindex"><title>Messaggi — mirconegri.com</title></head><body style="background:#111;color:#eee;font-family:monospace;max-width:800px;margin:0 auto;padding:16px;"><h1>Messaggi ricevuti (${messages.length})</h1>${rows}</body></html>`);
@@ -454,7 +534,7 @@ server.listen(PORT, HOST, () => {
   console.log(`   Origini consentite: ${ALLOWED_ORIGINS.join(', ')}`);
   console.log(`   Salvataggio locale: attivo -> ${DATA_FILE}`);
   console.log(`   Email (SMTP): ${SMTP_CONFIGURED ? `attiva -> ${EMAIL_TO} via ${SMTP_HOST}:${SMTP_PORT}` : 'disattivata (solo salvataggio locale, nessun account esterno)'}`);
-  console.log(`   Telegram: ${TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID ? 'attivo' : 'disattivato (opzionale)'}`);
+  console.log(`   Telegram: ${TELEGRAM_CONFIGURED ? 'attivo' : 'disattivato (opzionale)'}`);
   console.log(`   Admin: ${ADMIN_TOKEN ? 'attivo' : 'disattivato (ADMIN_TOKEN vuoto)'}`);
   if (ADMIN_TOKEN && ADMIN_TOKEN.length < 24) {
     console.warn('   ATTENZIONE: ADMIN_TOKEN è più corto di 24 caratteri. Usane uno lungo e casuale (es. 64 caratteri esadecimali).');
