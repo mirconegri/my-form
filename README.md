@@ -3,9 +3,9 @@
 [![Node.js](https://img.shields.io/badge/Node.js-18%2B-339933?style=for-the-badge&logo=node.js&logoColor=white)](https://nodejs.org/)
 [![License](https://img.shields.io/badge/License-MIT-green?style=for-the-badge)](LICENSE)
 
-A lightweight Node.js backend built to replace third-party form services (such as Formspree) for the contact form on [mirconegri.com](https://mirconegri.com).
+A lightweight, self-hosted contact form backend: a **Formspree alternative** with built-in anti-spam and a Telegram inbox, no database and no SaaS account. Built for the contact form on [mirconegri.com](https://mirconegri.com), usable for any static site.
 
-It runs on an **Android smartphone home server** via [Homedroid](https://homedroid.seltiv.com/) and is exposed securely over HTTPS at [form.mirconegri.com](https://form.mirconegri.com) using **Cloudflare Tunnel** — with no router port forwarding and no external SaaS accounts required. Submissions are saved locally by default; email and Telegram notifications are optional.
+It runs anywhere Node.js runs: a VPS, a home server, a Raspberry Pi, or — as in production here — an **Android smartphone home server** via [Homedroid](https://homedroid.seltiv.com/), exposed securely over HTTPS at [form.mirconegri.com](https://form.mirconegri.com) using **Cloudflare Tunnel**, with no router port forwarding. Submissions are saved locally by default; email and Telegram notifications are optional. If you are replacing a third-party form service and do not want to start from zero, this is the whole thing: one Node.js file, a JSONL message store, and a bot that tells you when someone writes.
 
 ## Table of Contents
 
