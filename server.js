@@ -59,7 +59,7 @@ function envValue(name) {
 }
 
 // Compare in /health: se la vedi, Homedroid sta eseguendo questa versione del file.
-const BUILD = '2026-12-24-telegram-env-diagnostics';
+const BUILD = '2026-12-24-admin-email-visible';
 const PORT = parseInt(process.env.PORT || '3005', 10);
 const HOST = process.env.HOST || '0.0.0.0';
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || 'https://mirconegri.com,https://www.mirconegri.com')
@@ -98,7 +98,7 @@ const MAX_BODY = 100 * 1024; // 100 KB
 const RATE_WINDOW_MS = 15 * 60 * 1000; // 15 minuti
 const RATE_MAX = 5; // max 5 invii per finestra per IP
 const rateLimit = new Map(); // ip -> [timestamp, ...]
-const ADMIN_FAIL_MAX = 10; // token sbagliati consentiti per finestra e per IP
+const ADMIN_FAIL_MAX = 5; // token sbagliati consentiti per finestra e per IP
 const adminFails = new Map(); // ip -> [timestamp, ...] dei soli tentativi falliti
 const MAX_TRACKED = 10000; // tetto agli IP tenuti in memoria (anti-esaurimento)
 
@@ -528,13 +528,19 @@ const server = http.createServer(async (req, res) => {
       const messages = await readMessages();
       if (!isPage) return adminJson(res, 200, { ok: true, count: messages.length, messages });
       // Pagina admin semplice, leggibile da browser
-      const rows = messages.map(m =>
-        `<article style="border:1px solid #555;padding:12px;margin:12px 0;">` +
-        `<strong>${escapeHtml(m.name)}</strong> &lt;${escapeHtml(m.email)}&gt;` +
-        (m.spam ? ` <strong>[SPAM${Array.isArray(m.spamReasons) && m.spamReasons.length ? ': ' + escapeHtml(m.spamReasons.join(', ')) : ''}]</strong>` : '') + `<br>` +
-        `<small>${escapeHtml(m.createdAt)}</small><p>${escapeHtml(m.message).replace(/\n/g, '<br>')}</p></article>`
-      ).join('') || '<p>Nessun messaggio ancora.</p>';
-      return adminHtml(res, 200, `<!doctype html><html><head><meta charset="utf-8"><meta name="robots" content="noindex"><title>Messaggi — mirconegri.com</title></head><body style="background:#111;color:#eee;font-family:monospace;max-width:800px;margin:0 auto;padding:16px;"><h1>Messaggi ricevuti (${messages.length})</h1>${rows}</body></html>`);
+      // L'email va scritta con @ come entità HTML: in chiaro, l'offuscamento
+      // email di Cloudflare la sostituisce con [email protected] e lo script
+      // che la decodifica è bloccato dalla CSP di questa pagina, così
+      // l'indirizzo del mittente sparisce e non si può ricontattare.
+      const rows = messages.map(m => {
+        const emailHtml = escapeHtml(m.email).replace(/@/g, '&#64;');
+        return `<article style="border:1px solid #555;padding:12px;margin:12px 0;overflow-wrap:anywhere;">` +
+          `<strong>${escapeHtml(m.name)}</strong>` +
+          (m.spam ? ` <strong>[SPAM${Array.isArray(m.spamReasons) && m.spamReasons.length ? ': ' + escapeHtml(m.spamReasons.join(', ')) : ''}]</strong>` : '') + `<br>` +
+          `Email: <a href="mailto:${emailHtml}" style="color:#8ab4f8;">${emailHtml}</a><br>` +
+          `<small>${escapeHtml(m.createdAt)}</small><p>${escapeHtml(m.message).replace(/\n/g, '<br>')}</p></article>`;
+      }).join('') || '<p>Nessun messaggio ancora.</p>';
+      return adminHtml(res, 200, `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>Messaggi — mirconegri.com</title></head><body style="background:#111;color:#eee;font-family:monospace;max-width:800px;margin:0 auto;padding:16px;"><h1>Messaggi ricevuti (${messages.length})</h1>${rows}</body></html>`);
     }
 
     return sendJson(res, 404, { ok: false, error: 'Not found' });
