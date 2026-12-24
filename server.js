@@ -59,7 +59,7 @@ function envValue(name) {
 }
 
 // Compare in /health: se la vedi, Homedroid sta eseguendo questa versione del file.
-const BUILD = '2026-12-24-admin-email-visible';
+const BUILD = '2026-12-24-telegram-token-check';
 const PORT = parseInt(process.env.PORT || '3005', 10);
 const HOST = process.env.HOST || '0.0.0.0';
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || 'https://mirconegri.com,https://www.mirconegri.com')
@@ -274,6 +274,32 @@ function fetchWithTimeout(url, options = {}, ms = 8000) {
   return fetch(url, { ...options, signal: controller.signal }).finally(() => clearTimeout(timer));
 }
 
+// Verifica all'avvio che il token in ambiente sia davvero quello di un bot:
+// un 404 da Telegram significa token sbagliato in ambiente, anche se le
+// variabili risultano presenti. Nei log e in /health finiscono solo
+// l'esito e lo username del bot, mai il token.
+const telegramCheck = { tokenValid: null, botUsername: null };
+async function checkTelegramToken() {
+  if (!TELEGRAM_BOT_TOKEN) return;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    const response = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getMe`, { signal: controller.signal })
+      .finally(() => clearTimeout(timer));
+    const data = await response.json().catch(() => null);
+    if (response.ok && data && data.ok && data.result) {
+      telegramCheck.tokenValid = true;
+      telegramCheck.botUsername = data.result.username || null;
+      console.log(`[telegram] token valido, bot @${telegramCheck.botUsername}`);
+    } else {
+      telegramCheck.tokenValid = false;
+      console.error(`[telegram] token NON valido (HTTP ${response.status}): ricopialo da @BotFather, senza prefisso bot e senza spazi`);
+    }
+  } catch (error) {
+    console.error(`[telegram] verifica token fallita: ${error && error.code ? error.code : 'errore di rete'}`);
+  }
+}
+
 async function sendTelegram(record) {
   if (!TELEGRAM_CONFIGURED) return false;
   try {
@@ -466,7 +492,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/health')) {
-      return sendJson(res, 200, { ok: true, service: 'contact-backend-mirconegri', build: BUILD, notifications: { telegram: TELEGRAM_CONFIGURED, email: SMTP_CONFIGURED }, telegramSetup: { botToken: Boolean(TELEGRAM_BOT_TOKEN), chatId: Boolean(TELEGRAM_CHAT_ID) }, time: new Date().toISOString() });
+      return sendJson(res, 200, { ok: true, service: 'contact-backend-mirconegri', build: BUILD, notifications: { telegram: TELEGRAM_CONFIGURED, email: SMTP_CONFIGURED }, telegramSetup: { botToken: Boolean(TELEGRAM_BOT_TOKEN), chatId: Boolean(TELEGRAM_CHAT_ID), tokenValid: telegramCheck.tokenValid, botUsername: telegramCheck.botUsername }, time: new Date().toISOString() });
     }
 
     if (req.method === 'POST' && url.pathname === '/contact') {
@@ -557,6 +583,7 @@ server.listen(PORT, HOST, () => {
   console.log(`   Email (SMTP): ${SMTP_CONFIGURED ? `attiva -> ${EMAIL_TO} via ${SMTP_HOST}:${SMTP_PORT}` : 'disattivata (solo salvataggio locale, nessun account esterno)'}`);
   console.log(`   Telegram: ${TELEGRAM_CONFIGURED ? 'attivo' : `disattivato (manca ${[!TELEGRAM_BOT_TOKEN && 'TELEGRAM_BOT_TOKEN', !TELEGRAM_CHAT_ID && 'TELEGRAM_CHAT_ID'].filter(Boolean).join(' e ')})`}`);
   console.log(`   Admin: ${ADMIN_TOKEN ? 'attivo' : 'disattivato (ADMIN_TOKEN vuoto)'}`);
+  checkTelegramToken();
   if (ADMIN_TOKEN && ADMIN_TOKEN.length < 24) {
     console.warn('   ATTENZIONE: ADMIN_TOKEN è più corto di 24 caratteri. Usane uno lungo e casuale (es. 64 caratteri esadecimali).');
   }
