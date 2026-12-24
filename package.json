@@ -1,7 +1,7 @@
 {
   "name": "contact-backend-mirconegri",
-  "version": "3.3.0",
-  "description": "Backend leggero per il modulo di contatto di mirconegri.com - salvataggio locale, email SMTP opzionale con casella esistente, niente Resend",
+  "version": "3.3.1",
+  "description": "Lightweight contact form backend for mirconegri.com - local saving, optional SMTP email with an existing mailbox, no Resend",
   "main": "server.js",
   "type": "module",
   "scripts": {

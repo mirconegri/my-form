@@ -1,11 +1,11 @@
 <!--
-  Form reale di mirconegri.com (sezione Transmit / CH 05).
-  Campi: name, email, message + checkbox privacy (obbligatoria) + honeypot "website".
-  Sostituisce l'action di Formspree con https://form.mirconegri.com/contact.
-  Mantiene le label minuscole e lo stile del sito: il CSS del sito resta quello che hai già.
-  Funziona in due modi:
-  - Senza JS: invio classico -> il backend reindirizza a /grazie.html
-  - Con JS (script sotto): invio in fetch() -> messaggio di successo inline, senza ricaricare
+  Real mirconegri.com form (Transmit / CH 05 section).
+  Fields: name, email, message + privacy checkbox (required) + "website" honeypot.
+  Replaces the Formspree action with https://form.mirconegri.com/contact.
+  Keeps the lowercase labels and the site style: your site CSS stays as is.
+  Works in two modes:
+  - Without JS: classic submission -> the backend redirects to the thank-you page
+  - With JS (script below): fetch() submission -> inline success message, no reload
 -->
 <form id="contact-form" action="https://form.mirconegri.com/contact" method="POST">
   <label for="name">name</label>
@@ -17,9 +17,9 @@
   <label for="message">message</label>
   <textarea id="message" name="message" required minlength="10" maxlength="2000" rows="6"></textarea>
 
-  <!-- Honeypot anti-bot: NON togliere, NON rendere visibile. I bot lo compilano, gli umani no. -->
+  <!-- Anti-bot honeypot: do NOT remove, do NOT make visible. Bots fill it in, humans do not. -->
   <div style="position:absolute;left:-9999px;top:auto;width:1px;height:1px;overflow:hidden;" aria-hidden="true">
-    <label for="website">Lascia vuoto questo campo</label>
+    <label for="website">Leave this field empty</label>
     <input id="website" name="website" type="text" tabindex="-1" autocomplete="off" value="">
   </div>
 

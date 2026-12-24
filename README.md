@@ -41,7 +41,7 @@ From a local run with two example submissions.
 - **Protected reading:** `/admin` and `/messages` compare the token in constant time, block an IP after 5 wrong tokens in 15 minutes (HTTP 429), and answer with `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `noindex` and a strict Content-Security-Policy on the page. Tracked IPs are capped at 10,000 so the in-memory maps cannot grow without limit.
 - **Open-redirect protection:** Validates any custom `_redirect` target against `ALLOWED_ORIGINS` before issuing a redirect.
 - **Optional non-blocking notifications:** SMTP email forwarding (via `nodemailer`) and Telegram Bot API alerts as fire-and-forget hooks. With both left unconfigured, the backend works in local-only mode.
-- **Telegram inbox commands:** When Telegram is configured, each notification carries **Segna come letto** (mark as read) and **Copia email** (copy email) buttons — Telegram rejects `mailto:` buttons, so copying is the working equivalent, and the address in the text stays tappable. The backend polls `getUpdates` (no new exposed port) and answers only the configured `TELEGRAM_CHAT_ID`: `/unseen` lists genuine unread messages, `/spam` lists the latest discarded ones with a **Non è spam** rescue button that re-notifies them as genuine, `/stats` counts today / 7 days / total, `/state` reports build, uptime and counts, `/clear` deletes already-read notification messages from the chat (records stay on disk; Telegram cannot delete messages older than 48 hours), `/restart` exits the process so the host supervisor restarts it and the bot confirms when it is back, `/help` lists the commands. Read/rescued state, notification message IDs and the polling offset persist in `telegram-state.json` inside the data directory; messages already present when that file is first created start as read.
+- **Telegram inbox commands:** When Telegram is configured, each notification carries **Mark as read** and **Copy email** buttons — Telegram rejects `mailto:` buttons, so copying is the working equivalent, and the address in the text stays tappable. The backend polls `getUpdates` (no new exposed port) and answers only the configured `TELEGRAM_CHAT_ID`: `/unseen` lists genuine unread messages, `/spam` lists the latest discarded ones with a **Not spam** rescue button that re-notifies them as genuine, `/stats` counts today / 7 days / total, `/state` reports build, uptime and counts, `/clear` deletes already-read notification messages from the chat (records stay on disk; Telegram cannot delete messages older than 48 hours), `/restart` exits the process so the host supervisor restarts it and the bot confirms when it is back, `/help` lists the commands. Read/rescued state, notification message IDs and the polling offset persist in `telegram-state.json` inside the data directory; messages already present when that file is first created start as read.
 
 ## Tech Stack
 
@@ -57,7 +57,7 @@ my-form/
 ├── server.js        # Core HTTP server, validation, rate limiter, storage & admin UI
 ├── package.json     # ESM configuration and dependencies (Node >= 18)
 ├── form.html        # Drop-in HTML form + progressive fetch() script for the frontend
-├── grazie.html      # Fallback confirmation page for non-JS form submissions
+├── thanks.html      # Fallback confirmation page for non-JS form submissions
 ├── .env.example     # Environment variable template
 ├── data/            # Stored submissions (messages.jsonl; .gitkeep keeps the folder in Git)
 ├── images/          # README screenshots (admin dashboard, terminal session)
@@ -112,7 +112,7 @@ curl -X POST https://form.mirconegri.com/contact \
 
 1. **Homedroid:** Connect this repository (branch `main`). Set the build command to `npm install` and the start command to `node server.js`, port `3005`, and add the required environment variables in the dashboard. Set `DATA_DIR` to a persistent folder outside the deployment directory so `messages.jsonl` is preserved across redeployments.
 2. **Cloudflare Tunnel:** In Cloudflare Zero Trust → Networks → Tunnels, add a Public Hostname (`form.mirconegri.com`) pointing to the backend on the Homedroid host (port `3005`).
-3. **Frontend integration:** Embed `form.html` into the contact section of the website. Classic no-JS submissions redirect to `REDIRECT_SUCCESS_URL` (by default the site's own `grazie.html`); the `grazie.html` in this repo is a minimal standalone version to serve only if your site does not have one.
+3. **Frontend integration:** Embed `form.html` into the contact section of the website. Classic no-JS submissions redirect to `REDIRECT_SUCCESS_URL` (by default the site's own thank-you page); the `thanks.html` in this repo is a minimal standalone version to serve only if your site does not have one.
 
 ## Configuration and Environment
 
@@ -123,8 +123,8 @@ Copy `.env.example` to `.env` for local development — the server loads it auto
 | `PORT` | No | `3005` | Port the HTTP server listens on |
 | `HOST` | No | `0.0.0.0` | Network interface bind address |
 | `ALLOWED_ORIGINS` | No | `https://mirconegri.com,https://www.mirconegri.com` | Comma-separated origins allowed for CORS and redirects (set to your own site's origins when self-hosting) |
-| `REDIRECT_SUCCESS_URL` | No | `https://mirconegri.com/grazie.html` | Redirect target after a standard HTML form submission |
-| `REDIRECT_ERROR_URL` | No | `https://mirconegri.com/?errore=1` | Redirect target on validation or rate-limit errors |
+| `REDIRECT_SUCCESS_URL` | No | `https://mirconegri.com/grazie.html` (the site's thank-you page) | Redirect target after a standard HTML form submission |
+| `REDIRECT_ERROR_URL` | No | `https://mirconegri.com/?error=1` | Redirect target on validation or rate-limit errors |
 | `ADMIN_TOKEN` | Recommended | *(disabled)* | Secret token required to access `/admin` and `/messages`; when unset, both endpoints return 403. Use at least 24 random characters (for example 64 hex characters from `randomBytes(32)`): the server warns at startup if it is shorter |
 | `DATA_DIR` | No | `./data` | Custom directory for `messages.jsonl` (useful for persistent storage across redeploys) |
 | `SMTP_HOST` | No | *(disabled)* | SMTP server hostname for optional email notifications |
@@ -142,7 +142,7 @@ Copy `.env.example` to `.env` for local development — the server loads it auto
 2. Set `TELEGRAM_BOT_TOKEN` in the Homedroid dashboard (never in Git or chat) and redeploy/restart.
 3. Open your new bot on Telegram, press **Start** and send it any message.
 4. Open `https://form.mirconegri.com/telegram/setup?token=<ADMIN_TOKEN>`: it lists the chat ID the bot saw. Set it as `TELEGRAM_CHAT_ID` on Homedroid and restart.
-5. Check `https://form.mirconegri.com/health`: `notifications.telegram` must be `true`. Spam-scored submissions are saved but not notified. If it stays `false`, `telegramSetup` in the same response and the startup log name the missing variable. At startup the backend also calls Telegram `getMe` with the configured token and logs `[telegram] token valido, bot @username` or `token NON valido`: a present but mistyped token (truncated, stray characters, a `bot` prefix) shows up there and as `telegramSetup.tokenValid: false` instead of failing silently on the first submission. Variable names are read case-insensitively and surrounding quotes are stripped. If the hosting panel does not pass the variables to the process, put them in a `.env` file inside the persistent data directory instead (`DATA_DIR/.env`, for example `/srv/form/data/.env` on Homedroid): it is read at startup, survives redeploys, and empty panel values do not shadow it.
+5. Check `https://form.mirconegri.com/health`: `notifications.telegram` must be `true`. Spam-scored submissions are saved but not notified. If it stays `false`, `telegramSetup` in the same response and the startup log name the missing variable. At startup the backend also calls Telegram `getMe` with the configured token and logs `[telegram] token valid, bot @username` or `token NOT valid`: a present but mistyped token (truncated, stray characters, a `bot` prefix) shows up there and as `telegramSetup.tokenValid: false` instead of failing silently on the first submission. Variable names are read case-insensitively and surrounding quotes are stripped. If the hosting panel does not pass the variables to the process, put them in a `.env` file inside the persistent data directory instead (`DATA_DIR/.env`, for example `/srv/form/data/.env` on Homedroid): it is read at startup, survives redeploys, and empty panel values do not shadow it.
 
 Note on SMTP: a receive-only forwarding alias (for example Cloudflare Email Routing, which is what `form@mirconegri.com` is) has no mailbox and cannot be `SMTP_USER`. Use a real mailbox you own (for example Gmail with an app password) as the sender and keep the alias only as `EMAIL_TO`.
 
