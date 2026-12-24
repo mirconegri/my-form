@@ -1,0 +1,50 @@
+---
+// Replace form.example.com with your my-form deployment, and add your
+// site origin to ALLOWED_ORIGINS on the backend.
+const ACTION = 'https://form.example.com/contact';
+---
+
+<form id="contact-form" action={ACTION} method="POST" enctype="multipart/form-data">
+  <label>Name <input name="name" required minlength="2" maxlength="100" autocomplete="name" /></label>
+  <label>Email <input name="email" type="email" required maxlength="254" autocomplete="email" /></label>
+  <label>Subject <input name="subject" maxlength="150" /></label>
+  <label>Message <textarea name="message" required minlength="10" maxlength="2000" rows="6"></textarea></label>
+  <label>Attachment <input name="attachment" type="file" accept=".pdf,.png,.jpg,.jpeg,.txt" /></label>
+
+  <!-- Anti-bot honeypot: do not remove, do not make visible. -->
+  <div style="position:absolute;left:-9999px;" aria-hidden="true">
+    <label>Leave this field empty <input name="website" tabindex="-1" autocomplete="off" /></label>
+  </div>
+
+  <label><input type="checkbox" name="privacy" required /> I have read and accept the privacy policy.</label>
+  <button type="submit">Send</button>
+  <p id="form-status" role="status" aria-live="polite"></p>
+</form>
+<p><small>Powered by <a href="https://github.com/mirconegri/my-form">my-form</a></small></p>
+
+<script>
+  const form = document.getElementById('contact-form');
+  const status = document.getElementById('form-status');
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    status.textContent = 'Sending...';
+    try {
+      const res = await fetch(form.action, {
+        method: 'POST',
+        headers: { Accept: 'application/json' },
+        body: new FormData(form),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok) {
+        status.textContent = 'Thanks! Message sent.';
+        form.reset();
+      } else if (res.status === 429) {
+        status.textContent = 'Too many messages. Try again in 15 minutes.';
+      } else {
+        status.textContent = 'Check the fields and try again.';
+      }
+    } catch {
+      status.textContent = 'Network error. Try again in a moment.';
+    }
+  });
+</script>

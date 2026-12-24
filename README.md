@@ -41,7 +41,14 @@ From a local run with two example submissions.
 - **Protected reading:** `/admin` and `/messages` compare the token in constant time, block an IP after 5 wrong tokens in 15 minutes (HTTP 429), and answer with `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `noindex` and a strict Content-Security-Policy on the page. Tracked IPs are capped at 10,000 so the in-memory maps cannot grow without limit.
 - **Open-redirect protection:** Validates any custom `_redirect` target against `ALLOWED_ORIGINS` before issuing a redirect.
 - **Optional non-blocking notifications:** SMTP email forwarding (via `nodemailer`) and Telegram Bot API alerts as fire-and-forget hooks. With both left unconfigured, the backend works in local-only mode.
-- **Telegram inbox commands:** When Telegram is configured, each notification carries **Mark as read** and **Copy email** buttons — Telegram rejects `mailto:` buttons, so copying is the working equivalent, and the address in the text stays tappable. The backend polls `getUpdates` (no new exposed port) and answers only the configured `TELEGRAM_CHAT_ID`: `/unseen` lists genuine unread messages, `/spam` lists the latest discarded ones with a **Not spam** rescue button that re-notifies them as genuine, `/stats` counts today / 7 days / total, `/state` reports build, uptime and counts, `/clear` deletes already-read notification messages from the chat (records stay on disk; Telegram cannot delete messages older than 48 hours), `/restart` exits the process so the host supervisor restarts it and the bot confirms when it is back, `/help` lists the commands. Read/rescued state, notification message IDs and the polling offset persist in `telegram-state.json` inside the data directory; messages already present when that file is first created start as read.
+- **Docker ready:** A `Dockerfile`, a `docker-compose.yml` and a published image at `ghcr.io/mirconegri/my-form` (built by GitHub Actions on every push to `main` and every version tag), with messages on a named volume.
+- **Copy-paste examples:** Plain HTML, Astro, Hugo and WordPress forms in [`examples/`](examples/), including the optional fields and the honeypot.
+- **Optional subject, phone and attachment:** Forms may add `subject`, `phone` and one `attachment` file (PDF/PNG/JPG/TXT, max 2 MB, stored next to the messages and downloadable from `/admin` with the admin token; spam attachments are never stored).
+- **Generic webhook:** `WEBHOOK_URL` receives a JSON POST for every genuine message, with `content`/`text` fields so Discord and Slack webhooks work as-is, plus an optional `X-Webhook-Secret` header. ntfy and custom endpoints work too.
+- **Multi-site mode:** One backend can serve several sites: `FORMS` maps a form key to its origins and redirects, forms send a hidden `_form` field, and each record keeps its form key.
+- **Guided setup page:** `/setup` (admin token) is a checklist of what is configured and what is missing — data directory, origins, Telegram token and chat id, SMTP, webhook, digest — with a one-click Telegram test message.
+- **Mute and daily digest:** `/mute [hours]` pauses Telegram notifications while messages keep being saved as unread, `/unmute` resumes; `DIGEST_TIME` sends a daily counts-and-unread digest on Telegram.
+- **Telegram inbox commands:** When Telegram is configured, each notification carries **Mark as read** and **Copy email** buttons — Telegram rejects `mailto:` buttons, so copying is the working equivalent, and the address in the text stays tappable. The backend polls `getUpdates` (no new exposed port) and answers only the configured `TELEGRAM_CHAT_ID`: `/unseen` lists genuine unread messages, `/spam` lists the latest discarded ones with a **Not spam** rescue button that re-notifies them as genuine, `/stats` counts today / 7 days / total, `/state` reports build, uptime and counts, `/clear` deletes already-read notification messages from the chat (records stay on disk; Telegram cannot delete messages older than 48 hours), `/restart` exits the process so the host supervisor restarts it and the bot confirms when it is back, `/mute` and `/unmute` pause and resume notifications, `/help` lists the commands. Read/rescued state, notification message IDs and the polling offset persist in `telegram-state.json` inside the data directory; messages already present when that file is first created start as read.
 
 ## Tech Stack
 
@@ -67,6 +74,16 @@ my-form/
 ```
 
 ## Getting Started
+
+### With Docker (fastest)
+
+```bash
+docker compose up -d
+```
+
+Edit `docker-compose.yml` first: your site origin in `ALLOWED_ORIGINS` and a long random `ADMIN_TOKEN`. Then open `http://localhost:3005/setup?token=<ADMIN_TOKEN>` for the guided checklist. The image is published at `ghcr.io/mirconegri/my-form`; messages live on the `my-form-data` volume.
+
+### Without Docker
 
 ### Prerequisites
 
@@ -97,6 +114,8 @@ The server starts on `http://localhost:3005`.
 | `POST` | `/contact` | CORS / Public | Accepts form submissions (`JSON` or `form-urlencoded`) |
 | `GET` | `/admin?token=<TOKEN>` | `ADMIN_TOKEN` | Renders an HTML view of received messages |
 | `GET` | `/messages?token=<TOKEN>` | `ADMIN_TOKEN` | Returns the latest 50 messages as JSON |
+| `GET` | `/setup?token=<TOKEN>` | `ADMIN_TOKEN` | Guided setup checklist: what is configured, what is missing, one-click Telegram test |
+| `GET` | `/attachments/<stored-name>?token=<TOKEN>` | `ADMIN_TOKEN` | Downloads a stored message attachment |
 | `GET` | `/telegram/setup?token=<TOKEN>` | `ADMIN_TOKEN` | Lists the chat IDs the Telegram bot has seen, to fill `TELEGRAM_CHAT_ID` without a third-party bot; once Telegram is configured it only reports that, because command polling owns `getUpdates` |
 
 Submit a message:
@@ -135,6 +154,10 @@ Copy `.env.example` to `.env` for local development — the server loads it auto
 | `EMAIL_TO` | No | `form@mirconegri.com` | Recipient email address |
 | `TELEGRAM_BOT_TOKEN` | No | *(disabled)* | Optional Telegram Bot API token |
 | `TELEGRAM_CHAT_ID` | No | *(disabled)* | Optional Telegram target chat ID |
+| `WEBHOOK_URL` | No | *(disabled)* | Optional generic webhook URL notified for every genuine message |
+| `WEBHOOK_SECRET` | No | — | Optional secret sent as `X-Webhook-Secret` header |
+| `FORMS` | No | — | Optional multi-site JSON map of form key to origins and redirects |
+| `DIGEST_TIME` | No | *(disabled)* | Optional daily Telegram digest time, `HH:MM` Europe/Rome |
 
 ### Telegram notifications
 

@@ -1,0 +1,27 @@
+services:
+  my-form:
+    image: ghcr.io/mirconegri/my-form:latest
+    # To build locally instead of pulling the published image, comment
+    # the image line above and uncomment the next one.
+    # build: .
+    restart: unless-stopped
+    ports:
+      - "3005:3005"
+    environment:
+      # Your site origin(s), comma-separated. Required for browser forms.
+      ALLOWED_ORIGINS: "https://example.com,https://www.example.com"
+      # Long random token for /admin, /messages and /setup.
+      ADMIN_TOKEN: "change-me-to-a-long-random-string"
+      # Optional Telegram notifications and bot commands.
+      TELEGRAM_BOT_TOKEN: ""
+      TELEGRAM_CHAT_ID: ""
+      # Optional generic webhook (Discord/Slack/ntfy/your endpoint).
+      WEBHOOK_URL: ""
+      WEBHOOK_SECRET: ""
+      # Optional daily Telegram digest, "HH:MM" Europe/Rome.
+      DIGEST_TIME: ""
+    volumes:
+      - my-form-data:/data
+
+volumes:
+  my-form-data:
