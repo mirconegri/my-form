@@ -25,7 +25,7 @@ It runs anywhere Node.js runs: a VPS, a home server, a Raspberry Pi, or — as i
 |---|---|
 | ![Admin dashboard listing received messages](images/admin.jpg) | ![Server startup and a test submission](images/terminal.png) |
 
-From a local run with two example submissions.
+From a local run with three example submissions, one of them spam.
 
 ## Features
 
