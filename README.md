@@ -35,18 +35,18 @@ From a local run with three example submissions, one of them spam.
 - **Strict CORS policy:** Rejects cross-origin `POST` requests not originating from configured allowlisted domains.
 - **Honeypot trap:** Silently discards bot submissions that fill out the hidden `website` or `_gotcha` field while returning a simulated success response.
 - **Spam scoring:** Each submission gets a spam score (links, earning promises, bot price probes, messaging-app solicitations, gibberish, exact duplicates, repeat short senders). At score 3 or more the message is still saved and marked `[SPAM: reasons]` in `/admin`, but no email or Telegram notification is sent, so a false positive is never lost. A single link in a genuine message (2 points) still notifies.
-- **In-memory rate limiting:** Caps submissions at 5 requests per 15 minutes per IP, reading real client IPs from `CF-Connecting-IP` / `X-Forwarded-For` headers.
+- **In-memory rate limiting:** Caps submissions at 5 requests per 15 minutes per IP. Forwarded client-IP headers (`CF-Connecting-IP` / `X-Forwarded-For`) are spoofable, so they are ignored unless `TRUST_PROXY` says a known proxy sets them (`cloudflare` behind a Cloudflare Tunnel, `true` behind another trusted reverse proxy).
 - **Input sanitization & validation:** Strips control characters, enforces field length limits (`name` at least 2 characters, `message` at least 2 characters on the server; the bundled `form.html` asks for at least 10 characters in the browser), validates email syntax, and requires explicit privacy policy consent. Text is stored as typed and escaped wherever it is shown (admin page, email, Telegram), so characters like `<` and `>` are kept.
 - **Minimal data:** Each record holds only id, date, name, email, message, the consent flag and the spam verdict (flag, score and reasons). IP address and user agent are never stored or logged: the IP is used in memory only for rate limiting and is lost on restart.
-- **Protected reading:** `/admin` and `/messages` compare the token in constant time, block an IP after 5 wrong tokens in 15 minutes (HTTP 429), and answer with `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `noindex` and a strict Content-Security-Policy on the page. Tracked IPs are capped at 10,000 so the in-memory maps cannot grow without limit.
+- **Protected reading:** `/admin` asks for the token in a login form and then carries the session in an `HttpOnly`, `SameSite=Strict` cookie holding an HMAC of the token, so the secret never appears in a URL, browser history or proxy log; API clients can send it as the `X-Admin-Token` header instead. Comparisons are constant-time, an IP is blocked after 5 wrong tokens in 15 minutes (HTTP 429), and answers carry `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `noindex` and a strict Content-Security-Policy. Tracked IPs are capped at 10,000 so the in-memory maps cannot grow without limit.
 - **Open-redirect protection:** Validates any custom `_redirect` target against `ALLOWED_ORIGINS` before issuing a redirect.
 - **Optional non-blocking notifications:** SMTP email forwarding (via `nodemailer`) and Telegram Bot API alerts as fire-and-forget hooks. With both left unconfigured, the backend works in local-only mode.
 - **Docker ready:** A `Dockerfile`, a `docker-compose.yml` and a published image at `ghcr.io/mirconegri/my-form` (built by GitHub Actions on every push to `main` and every version tag), with messages on a named volume.
 - **Copy-paste examples:** Plain HTML, Astro, Hugo and WordPress forms in [`examples/`](examples/), including the optional fields and the honeypot.
-- **Optional subject, phone and attachment:** Forms may add `subject`, `phone` and one `attachment` file (PDF/PNG/JPG/TXT, max 2 MB, stored next to the messages and downloadable from `/admin` with the admin token; spam attachments are never stored).
+- **Optional subject, phone and attachment:** Forms may add `subject`, `phone` and one `attachment` file (PDF/PNG/JPG/TXT, max 2 MB, stored next to the messages and downloadable from `/admin`; spam attachments are never stored). The real type is sniffed from the file bytes and must match the declared type, and the stored name always ends with that type's extension, so a `selfie.jpg.php` cannot keep its `.php`.
 - **Generic webhook:** `WEBHOOK_URL` receives a JSON POST for every genuine message, with `content`/`text` fields so Discord and Slack webhooks work as-is, plus an optional `X-Webhook-Secret` header. ntfy and custom endpoints work too.
 - **Multi-site mode:** One backend can serve several sites: `FORMS` maps a form key to its origins and redirects, forms send a hidden `_form` field, and each record keeps its form key.
-- **Guided setup page:** `/setup` (admin token) is a checklist of what is configured and what is missing — data directory, origins, Telegram token and chat id, SMTP, webhook, digest — with a one-click Telegram test message.
+- **Guided setup page:** `/setup` (admin login) is a checklist of what is configured and what is missing — data directory, origins, Telegram token and chat id, SMTP, webhook, digest — with a one-click Telegram test message.
 - **Mute and daily digest:** `/mute [hours]` pauses Telegram notifications while messages keep being saved as unread, `/unmute` resumes; `DIGEST_TIME` sends a daily counts-and-unread digest on Telegram.
 - **Telegram inbox commands:** When Telegram is configured, each notification carries **Mark as read** and **Copy email** buttons — Telegram rejects `mailto:` buttons, so copying is the working equivalent, and the address in the text stays tappable. The backend polls `getUpdates` (no new exposed port) and answers only the configured `TELEGRAM_CHAT_ID`: `/unseen` lists genuine unread messages, `/spam` lists the latest discarded ones with a **Not spam** rescue button that re-notifies them as genuine, `/stats` counts today / 7 days / total, `/state` reports build, uptime and counts, `/clear` deletes already-read notification messages from the chat (records stay on disk; Telegram cannot delete messages older than 48 hours), `/restart` exits the process so the host supervisor restarts it and the bot confirms when it is back, `/mute` and `/unmute` pause and resume notifications, `/help` lists the commands. Read/rescued state, notification message IDs and the polling offset persist in `telegram-state.json` inside the data directory; messages already present when that file is first created start as read.
 
@@ -81,7 +81,7 @@ my-form/
 docker compose up -d
 ```
 
-Edit `docker-compose.yml` first: your site origin in `ALLOWED_ORIGINS` and a long random `ADMIN_TOKEN`. Then open `http://localhost:3005/setup?token=<ADMIN_TOKEN>` for the guided checklist. The image is published at `ghcr.io/mirconegri/my-form`; messages live on the `my-form-data` volume.
+Edit `docker-compose.yml` first: your site origin in `ALLOWED_ORIGINS` and a long random `ADMIN_TOKEN`. Then open `http://localhost:3005/setup` and log in with the token for the guided checklist. The image is published at `ghcr.io/mirconegri/my-form`; messages live on the `my-form-data` volume.
 
 ### Without Docker
 
@@ -112,11 +112,13 @@ The server starts on `http://localhost:3005`.
 | --- | --- | --- | --- |
 | `GET` | `/` or `/health` | Public | Health check returning service status, build, whether Telegram/email notifications are configured and which Telegram variable is present and whether the bot token is valid (`telegramSetup.botToken` / `chatId` / `tokenValid` / `botUsername`, no secrets) and UTC timestamp |
 | `POST` | `/contact` | CORS / Public | Accepts form submissions (`JSON` or `form-urlencoded`) |
-| `GET` | `/admin?token=<TOKEN>` | `ADMIN_TOKEN` | Renders an HTML view of received messages |
-| `GET` | `/messages?token=<TOKEN>` | `ADMIN_TOKEN` | Returns the latest 50 messages as JSON |
-| `GET` | `/setup?token=<TOKEN>` | `ADMIN_TOKEN` | Guided setup checklist: what is configured, what is missing, one-click Telegram test |
-| `GET` | `/attachments/<stored-name>?token=<TOKEN>` | `ADMIN_TOKEN` | Downloads a stored message attachment |
-| `GET` | `/telegram/setup?token=<TOKEN>` | `ADMIN_TOKEN` | Lists the chat IDs the Telegram bot has seen, to fill `TELEGRAM_CHAT_ID` without a third-party bot; once Telegram is configured it only reports that, because command polling owns `getUpdates` |
+| `GET` | `/admin` | Admin session | Renders an HTML view of received messages (login form when logged out) |
+| `POST` | `/admin/login` | `ADMIN_TOKEN` in the form | Logs in and sets the session cookie |
+| `POST` | `/admin/logout` | Admin session | Clears the session cookie |
+| `GET` | `/messages` | Admin session or `X-Admin-Token` header | Returns the latest 50 messages as JSON |
+| `GET` | `/setup` | Admin session | Guided setup checklist: what is configured, what is missing, one-click Telegram test |
+| `GET` | `/attachments/<stored-name>` | Admin session or `X-Admin-Token` header | Downloads a stored message attachment |
+| `GET` | `/telegram/setup` | Admin session or `X-Admin-Token` header | Lists the chat IDs the Telegram bot has seen, to fill `TELEGRAM_CHAT_ID` without a third-party bot; once Telegram is configured it only reports that, because command polling owns `getUpdates` |
 
 Submit a message:
 
@@ -129,7 +131,7 @@ curl -X POST https://form.example.com/contact \
 
 ### Self-Hosting Deployment (Homedroid + Cloudflare Tunnel)
 
-1. **Homedroid:** Connect this repository (branch `main`). Set the build command to `npm install` and the start command to `node server.js`, port `3005`, and add the required environment variables in the dashboard. Set `DATA_DIR` to a persistent folder outside the deployment directory so `messages.jsonl` is preserved across redeployments.
+1. **Homedroid:** Connect this repository (branch `main`). Set the build command to `npm install` and the start command to `node server.js`, port `3005`, and add the required environment variables in the dashboard. Set `DATA_DIR` to a persistent folder outside the deployment directory so `messages.jsonl` is preserved across redeployments, and `TRUST_PROXY=cloudflare` so rate limiting sees real client IPs through the tunnel.
 2. **Cloudflare Tunnel:** In Cloudflare Zero Trust → Networks → Tunnels, add a Public Hostname (for example `form.example.com`) pointing to the backend host (port `3005`).
 3. **Frontend integration:** Embed `form.html` into the contact section of the website. Classic no-JS submissions redirect to `REDIRECT_SUCCESS_URL` (by default the site's own thank-you page); the `thanks.html` in this repo is a minimal standalone version to serve only if your site does not have one.
 
@@ -146,7 +148,8 @@ Copy `.env.example` to `.env` for local development — the server loads it auto
 | `ALLOWED_ORIGINS` | No | `http://localhost:3000` | Comma-separated origins allowed for CORS and redirects: set your site's origins |
 | `REDIRECT_SUCCESS_URL` | No | `/thanks` (served by the backend) | Redirect target after a standard HTML form submission |
 | `REDIRECT_ERROR_URL` | No | `/thanks?error=1` | Redirect target on validation or rate-limit errors |
-| `ADMIN_TOKEN` | Recommended | *(disabled)* | Secret token required to access `/admin` and `/messages`; when unset, both endpoints return 403. Use at least 24 random characters (for example 64 hex characters from `randomBytes(32)`): the server warns at startup if it is shorter |
+| `ADMIN_TOKEN` | Recommended | *(disabled)* | Secret token typed into the `/admin` login form (or sent as `X-Admin-Token` header); when unset, admin endpoints return 403. Use at least 24 random characters (for example 64 hex characters from `randomBytes(32)`): the server warns at startup if it is shorter |
+| `TRUST_PROXY` | No | *(off)* | Trust forwarded client-IP headers for rate limiting and the admin lockout: `cloudflare` behind a Cloudflare Tunnel, `true` behind another trusted reverse proxy. Leave off when the backend is directly reachable, the headers are spoofable there |
 | `DATA_DIR` | No | `./data` | Custom directory for `messages.jsonl` (useful for persistent storage across redeploys) |
 | `SMTP_HOST` | No | *(disabled)* | SMTP server hostname for optional email notifications |
 | `SMTP_PORT` | No | `587` | SMTP port (`465` for SSL, `587` for STARTTLS) |
@@ -166,7 +169,7 @@ Copy `.env.example` to `.env` for local development — the server loads it auto
 1. On Telegram, open [@BotFather](https://t.me/BotFather), send `/newbot`, choose a name and username, and copy the bot token.
 2. Set `TELEGRAM_BOT_TOKEN` in the Homedroid dashboard (never in Git or chat) and redeploy/restart.
 3. Open your new bot on Telegram, press **Start** and send it any message.
-4. Open `https://your-backend.example/telegram/setup?token=<ADMIN_TOKEN>`: it lists the chat ID the bot saw. Set it as `TELEGRAM_CHAT_ID` and restart.
+4. Log in at `https://your-backend.example/admin`, then open `https://your-backend.example/telegram/setup`: it lists the chat ID the bot saw. Set it as `TELEGRAM_CHAT_ID` and restart.
 5. Check `https://your-backend.example/health`: `notifications.telegram` must be `true`. Spam-scored submissions are saved but not notified. If it stays `false`, `telegramSetup` in the same response and the startup log name the missing variable. At startup the backend also calls Telegram `getMe` with the configured token and logs `[telegram] token valid, bot @username` or `token NOT valid`: a present but mistyped token (truncated, stray characters, a `bot` prefix) shows up there and as `telegramSetup.tokenValid: false` instead of failing silently on the first submission. Variable names are read case-insensitively and surrounding quotes are stripped. If the hosting panel does not pass the variables to the process, put them in a `.env` file inside the persistent data directory instead (`DATA_DIR/.env`, for example `/srv/form/data/.env` on Homedroid): it is read at startup, survives redeploys, and empty panel values do not shadow it.
 
 Note on SMTP: a receive-only forwarding alias (for example a Cloudflare Email Routing address) has no mailbox and cannot be `SMTP_USER`. Use a real mailbox you own (for example Gmail with an app password) as the sender and keep the alias only as `EMAIL_TO`.

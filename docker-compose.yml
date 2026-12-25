@@ -15,6 +15,9 @@ services:
       WEBHOOK_URL: ""
       WEBHOOK_SECRET: ""
       DIGEST_TIME: ""
+      # Set to "cloudflare" behind a Cloudflare Tunnel, "true" behind
+      # another trusted reverse proxy; empty ignores forwarded IP headers.
+      TRUST_PROXY: ""
     volumes:
       - my-form-data:/data
 

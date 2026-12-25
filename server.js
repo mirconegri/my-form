@@ -36,7 +36,7 @@ function envValue(name) {
 }
 
 // Build tag shown in /health, so you know what is actually running.
-const BUILD = '2026-12-24-general';
+const BUILD = '2026-12-26-hardening';
 const PORT = parseInt(process.env.PORT || '3005', 10);
 const HOST = process.env.HOST || '0.0.0.0';
 const SITE_NAME = envValue('SITE_NAME') || 'my website';
@@ -76,6 +76,9 @@ const ALL_ORIGINS = [...new Set([...ALLOWED_ORIGINS, ...Object.values(FORMS).fla
 const DIGEST_TIME = envValue('DIGEST_TIME');
 
 const ADMIN_TOKEN = (process.env.ADMIN_TOKEN || '').trim();
+// Forwarded IP headers are spoofable: trust them only behind a known proxy.
+// 'cloudflare' trusts CF-Connecting-IP, 'true' also X-Forwarded-For.
+const TRUST_PROXY = envValue('TRUST_PROXY').toLowerCase();
 // Redirects for classic no-JS submissions; defaults serve our own /thanks.
 const REDIRECT_SUCCESS = process.env.REDIRECT_SUCCESS_URL || '/thanks';
 const REDIRECT_ERROR = process.env.REDIRECT_ERROR_URL || '/thanks?error=1';
@@ -91,11 +94,20 @@ const adminFails = new Map(); // ip -> [timestamp, ...] of failed attempts only
 const MAX_TRACKED = 10000; // cap on IPs kept in memory (exhaustion guard)
 
 function getClientIp(req) {
+  const socketIp = req.socket.remoteAddress || 'unknown';
+  if (TRUST_PROXY !== 'cloudflare' && TRUST_PROXY !== 'true') return socketIp;
   const cfIp = req.headers['cf-connecting-ip'];
-  if (typeof cfIp === 'string' && cfIp) return cfIp.trim();
-  const xff = req.headers['x-forwarded-for'];
-  if (typeof xff === 'string' && xff) return xff.split(',')[0].trim();
-  return req.socket.remoteAddress || 'unknown';
+  if (typeof cfIp === 'string' && isIpLike(cfIp.trim())) return cfIp.trim();
+  if (TRUST_PROXY === 'true') {
+    const xff = req.headers['x-forwarded-for'];
+    if (typeof xff === 'string' && isIpLike(xff.split(',')[0].trim())) return xff.split(',')[0].trim();
+  }
+  return socketIp;
+}
+
+// A forwarded value only counts if it at least looks like an IP address.
+function isIpLike(value) {
+  return value.length <= 45 && /^[0-9a-fA-F.:]+$/.test(value);
 }
 
 function isRateLimited(ip) {
@@ -142,6 +154,54 @@ function tokenMatches(given) {
   const a = crypto.createHash('sha256').update(given).digest();
   const b = crypto.createHash('sha256').update(ADMIN_TOKEN).digest();
   return crypto.timingSafeEqual(a, b);
+}
+
+// The browser session cookie holds an HMAC of the token, never the token
+// itself, so the secret stays out of URLs, history and proxy logs.
+function adminCookieValue() {
+  return crypto.createHmac('sha256', ADMIN_TOKEN).update('my-form-admin-v1').digest('hex');
+}
+
+function hasAdminCookie(req) {
+  if (!ADMIN_TOKEN) return false;
+  const match = /(?:^|;\s*)myform_admin=([0-9a-f]{64})(?:;|$)/.exec(req.headers.cookie || '');
+  if (!match) return false;
+  return crypto.timingSafeEqual(Buffer.from(match[1]), Buffer.from(adminCookieValue()));
+}
+
+function adminCookieHeader(req, maxAge) {
+  const secure = SITE_URL.startsWith('https://') ||
+    (TRUST_PROXY && String(req.headers['x-forwarded-proto'] || '').includes('https'));
+  return `myform_admin=${maxAge ? adminCookieValue() : ''}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAge}` +
+    (secure ? '; Secure' : '');
+}
+
+// Admin auth: session cookie in the browser, X-Admin-Token header for API
+// clients. A wrong header token counts toward the lockout; a missing or
+// stale credential does not, so nobody can lock the owner out by visiting.
+function authorizeAdmin(req) {
+  if (hasAdminCookie(req) || tokenMatches(req.headers['x-admin-token'])) return true;
+  if (req.headers['x-admin-token']) adminFailed(getClientIp(req));
+  return false;
+}
+
+const LOGIN_NEXT = new Set(['/admin', '/setup', '/telegram/setup']);
+
+// Login form: the token is posted once, then the cookie carries the session.
+function adminLoginPage(res, status, next, error) {
+  const target = LOGIN_NEXT.has(next) ? next : '/admin';
+  return adminHtml(res, status, `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>Admin login — my-form</title></head><body style="background:#111;color:#eee;font-family:monospace;max-width:480px;margin:0 auto;padding:48px 16px;"><h1>Admin login</h1>${error ? `<p style="color:#f87171;">${escapeHtml(error)}</p>` : ''}<form method="post" action="/admin/login"><input type="hidden" name="next" value="${target}"><label>Admin token<br><input type="password" name="token" autocomplete="current-password" required autofocus style="width:100%;padding:10px;margin:8px 0;background:#1a1a1a;color:#eee;border:1px solid #555;"></label><button type="submit" style="padding:10px 18px;background:#22c55e;border:0;font-family:monospace;cursor:pointer;">Log in</button></form></body></html>`);
+}
+
+// Sniff the real attachment type from its bytes; the declared type alone
+// is client-controlled and proves nothing.
+function sniffAttachmentType(data) {
+  if (data.length >= 5 && data.subarray(0, 5).toString('latin1') === '%PDF-') return 'application/pdf';
+  if (data.length >= 8 && data.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'image/png';
+  if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return 'image/jpeg';
+  // Text in any encoding (UTF-8, Latin-1): no NUL or control bytes.
+  if (data.length && !data.some(b => b < 0x09 || (b > 0x0d && b < 0x20) || b === 0x7f)) return 'text/plain';
+  return null;
 }
 
 function clean(value, max) {
@@ -194,7 +254,7 @@ function adminHtml(res, status, html, extra = {}) {
     ...ADMIN_HEADERS,
     ...extra,
     'Content-Type': 'text/html; charset=utf-8',
-    'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+    'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
   });
   res.end(html);
 }
@@ -426,7 +486,7 @@ function parseMultipart(buffer, contentType) {
     const data = buffer.slice(dataStart, next - 2); // strip trailing CRLF
     const name = /name="([^"]+)"/.exec(headers)?.[1];
     const filename = /filename="([^"]*)"/.exec(headers)?.[1];
-    const type = /content-type:\s*([^\r\n]+)/i.exec(headers)?.[1]?.trim().toLowerCase();
+    const type = /content-type:\s*([^\r\n;]+)/i.exec(headers)?.[1]?.trim().toLowerCase();
     if (name && filename) {
       if (name === 'attachment' && filename) file = { filename, type: type || '', data };
     } else if (name) {
@@ -796,7 +856,7 @@ async function handleContact(req, res) {
   if (message.length < 2) errors.push('message');
   if (!privacyAccepted) errors.push('privacy');
   if (phone && !/^[+0-9][0-9 .()-]{4,29}$/.test(phone)) errors.push('phone');
-  if (attachmentFile && (attachmentFile.data.length > MAX_ATTACHMENT || !ATTACHMENT_TYPES[attachmentFile.type])) errors.push('attachment');
+  if (attachmentFile && (attachmentFile.data.length > MAX_ATTACHMENT || sniffAttachmentType(attachmentFile.data) !== attachmentFile.type)) errors.push('attachment');
 
   if (errors.length > 0) {
     if (jsonMode) return sendJson(res, 400, { ok: false, error: 'Invalid fields.', fields: errors });
@@ -820,7 +880,11 @@ async function handleContact(req, res) {
     spamReasons: spam.reasons,
   };
   if (attachmentFile && !spam.spam) {
-    const safeName = path.basename(attachmentFile.filename).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80) || ('attachment' + ATTACHMENT_TYPES[attachmentFile.type]);
+    // Force the extension of the sniffed type: selfie.jpg.php cannot keep .php.
+    const ext = ATTACHMENT_TYPES[attachmentFile.type];
+    const base = path.basename(attachmentFile.filename).replace(/[^a-zA-Z0-9._-]/g, '_')
+      .replace(/\.[^.]*$/, '').slice(0, 80 - ext.length).replace(/\.+$/, '') || 'attachment';
+    const safeName = base + ext;
     const storedName = `${record.id}-${safeName}`;
     try {
       await fs.mkdir(path.join(DATA_DIR, 'attachments'), { recursive: true });
@@ -869,7 +933,9 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
 
     const origin = req.headers.origin;
-    if (origin && req.method === 'POST' && !ALL_ORIGINS.includes(origin)) {
+    let sameHost = false;
+    try { sameHost = Boolean(origin) && new URL(origin).host === req.headers.host; } catch { /* malformed origin */ }
+    if (origin && req.method === 'POST' && !sameHost && !ALL_ORIGINS.includes(origin)) {
       return sendJson(res, 403, { ok: false, error: 'Origin not allowed.' });
     }
 
@@ -886,14 +952,32 @@ const server = http.createServer(async (req, res) => {
       return await handleContact(req, res);
     }
 
+    // Admin login/logout: token posted once, session cookie after that.
+    if (req.method === 'POST' && url.pathname === '/admin/login') {
+      if (!ADMIN_TOKEN) return adminHtml(res, 403, '<h1>Admin disabled</h1><p>Set ADMIN_TOKEN in the environment variables.</p>');
+      const ip = getClientIp(req);
+      if (adminBlocked(ip)) return adminHtml(res, 429, '<h1>Too many attempts</h1><p>Try again in 15 minutes.</p>', { 'Retry-After': String(RATE_WINDOW_MS / 1000) });
+      let data = {};
+      try { data = parseBody((await readBody(req)).toString('utf8'), String(req.headers['content-type'] || '')); } catch { /* oversized body */ }
+      if (!tokenMatches(typeof data.token === 'string' ? data.token.trim() : '')) {
+        adminFailed(ip);
+        return adminLoginPage(res, 401, data.next, 'Invalid token.');
+      }
+      res.writeHead(303, { ...ADMIN_HEADERS, Location: LOGIN_NEXT.has(data.next) ? data.next : '/admin', 'Set-Cookie': adminCookieHeader(req, 7 * 24 * 60 * 60) });
+      return res.end();
+    }
+
+    if (req.method === 'POST' && url.pathname === '/admin/logout') {
+      res.writeHead(303, { ...ADMIN_HEADERS, Location: '/admin', 'Set-Cookie': adminCookieHeader(req, 0) });
+      return res.end();
+    }
+
     // Telegram setup helper: chat ids the bot has seen.
     if (req.method === 'GET' && url.pathname === '/telegram/setup') {
       if (!ADMIN_TOKEN) return adminJson(res, 403, { ok: false, error: 'Set ADMIN_TOKEN first.' });
-      const ip = getClientIp(req);
-      if (adminBlocked(ip)) return adminJson(res, 429, { ok: false, error: 'Too many attempts.' }, { 'Retry-After': String(RATE_WINDOW_MS / 1000) });
-      if (!tokenMatches(url.searchParams.get('token') || req.headers['x-admin-token'])) {
-        adminFailed(ip);
-        return adminJson(res, 401, { ok: false, error: 'Invalid token.' });
+      if (!authorizeAdmin(req)) {
+        if (adminBlocked(getClientIp(req))) return adminJson(res, 429, { ok: false, error: 'Too many attempts.' }, { 'Retry-After': String(RATE_WINDOW_MS / 1000) });
+        return adminJson(res, 401, { ok: false, error: 'Log in at /admin first, or send the X-Admin-Token header.' });
       }
       if (!TELEGRAM_BOT_TOKEN) return adminJson(res, 400, { ok: false, error: 'TELEGRAM_BOT_TOKEN is not set on the host.' });
       if (TELEGRAM_CONFIGURED) return adminJson(res, 200, { ok: true, telegramConfigured: true, botUsername: telegramCheck.botUsername, next: 'Telegram is already configured: command polling owns getUpdates, this page is only useful before setting TELEGRAM_CHAT_ID.' });
@@ -922,47 +1006,41 @@ const server = http.createServer(async (req, res) => {
 
     // Guided setup checklist, admin token only.
     if (req.method === 'GET' && url.pathname === '/setup') {
-      const ip = getClientIp(req);
       if (!ADMIN_TOKEN) return adminHtml(res, 403, '<h1>Setup disabled</h1><p>Set ADMIN_TOKEN in the environment variables first.</p>');
-      if (adminBlocked(ip)) return adminHtml(res, 429, '<h1>Too many attempts</h1><p>Try again in 15 minutes.</p>');
-      if (!tokenMatches(url.searchParams.get('token') || req.headers['x-admin-token'])) {
-        adminFailed(ip);
-        return adminHtml(res, 401, '<h1>Invalid token</h1><p>Open /setup with your admin token.</p>');
+      if (!authorizeAdmin(req)) {
+        if (adminBlocked(getClientIp(req))) return adminHtml(res, 429, '<h1>Too many attempts</h1><p>Try again in 15 minutes.</p>');
+        return adminLoginPage(res, 401, '/setup');
       }
       let dataWritable = true;
       try { await fs.mkdir(DATA_DIR, { recursive: true }); await fs.access(DATA_DIR, fs.constants.W_OK); } catch { dataWritable = false; }
       const row = (ok, label, hint) => `<li>${ok ? '✅' : '⚠️'} <strong>${label}</strong>${hint ? ' — ' + hint : ''}</li>`;
-      const token = encodeURIComponent(url.searchParams.get('token') || '');
       return adminHtml(res, 200, `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>Setup — my-form</title></head><body style="background:#111;color:#eee;font-family:monospace;max-width:800px;margin:0 auto;padding:16px;"><h1>my-form setup</h1><p>Build ${BUILD}</p><ul>` +
         row(Boolean(process.env.SITE_NAME), 'Site name', escapeHtml(SITE_NAME)) +
         row(dataWritable, 'Data directory writable', escapeHtml(DATA_DIR)) +
         row(true, 'Allowed origins', escapeHtml(ALL_ORIGINS.join(', '))) +
         row(Object.keys(FORMS).length > 0, 'Multi-site forms', Object.keys(FORMS).length ? escapeHtml(Object.keys(FORMS).join(', ')) : 'single site (set FORMS for several)') +
         row(Boolean(TELEGRAM_BOT_TOKEN), 'Telegram bot token', TELEGRAM_BOT_TOKEN ? (telegramCheck.tokenValid ? 'valid, bot @' + escapeHtml(telegramCheck.botUsername || '?') : 'present, validity unverified') : 'set TELEGRAM_BOT_TOKEN') +
-        row(Boolean(TELEGRAM_CHAT_ID), 'Telegram chat id', TELEGRAM_CHAT_ID ? 'set' : 'message your bot, then open /telegram/setup with your admin token') +
+        row(Boolean(TELEGRAM_CHAT_ID), 'Telegram chat id', TELEGRAM_CHAT_ID ? 'set' : 'message your bot, then open /telegram/setup') +
         row(SMTP_CONFIGURED, 'Email via SMTP', SMTP_CONFIGURED ? 'active' : 'optional, off') +
         row(Boolean(WEBHOOK_URL), 'Webhook', WEBHOOK_URL ? 'active' : 'optional, off') +
         row(Boolean(DIGEST_TIME), 'Daily digest', DIGEST_TIME ? 'at ' + escapeHtml(DIGEST_TIME) + ' Europe/Rome' : 'optional, off') +
-        `</ul><p><a style="color:#8ab4f8;" href="/setup/test-telegram?token=${token}">Send a Telegram test message</a> · <a style="color:#8ab4f8;" href="/admin?token=${token}">Open /admin</a></p></body></html>`);
+        row(TRUST_PROXY === 'cloudflare' || TRUST_PROXY === 'true', 'Proxy trust', TRUST_PROXY ? escapeHtml(TRUST_PROXY) : 'off — set TRUST_PROXY=cloudflare behind a Cloudflare Tunnel so rate limiting sees real client IPs') +
+        `</ul><p><a style="color:#8ab4f8;" href="/setup/test-telegram">Send a Telegram test message</a> · <a style="color:#8ab4f8;" href="/admin">Open /admin</a></p></body></html>`);
     }
 
     if (req.method === 'GET' && url.pathname === '/setup/test-telegram') {
-      const ip = getClientIp(req);
-      if (!ADMIN_TOKEN || adminBlocked(ip) || !tokenMatches(url.searchParams.get('token') || req.headers['x-admin-token'])) {
-        if (ADMIN_TOKEN && !adminBlocked(ip)) adminFailed(ip);
-        return adminJson(res, 401, { ok: false, error: 'Invalid token.' });
+      if (!ADMIN_TOKEN || !authorizeAdmin(req)) {
+        return adminJson(res, 401, { ok: false, error: 'Log in at /admin first, or send the X-Admin-Token header.' });
       }
       if (!TELEGRAM_CONFIGURED) return adminJson(res, 400, { ok: false, error: 'Telegram is not configured yet.' });
       const sent = await sendBotMessage('✅ my-form test message: Telegram notifications work.');
       return adminJson(res, sent ? 200 : 502, { ok: Boolean(sent) });
     }
 
-    // Attachment download, admin token only.
+    // Attachment download, admin session or token header only.
     if (req.method === 'GET' && url.pathname.startsWith('/attachments/')) {
-      const ip = getClientIp(req);
-      if (!ADMIN_TOKEN || adminBlocked(ip) || !tokenMatches(url.searchParams.get('token') || req.headers['x-admin-token'])) {
-        if (ADMIN_TOKEN && !adminBlocked(ip)) adminFailed(ip);
-        return adminJson(res, 401, { ok: false, error: 'Invalid token.' });
+      if (!ADMIN_TOKEN || !authorizeAdmin(req)) {
+        return adminJson(res, 401, { ok: false, error: 'Log in at /admin first, or send the X-Admin-Token header.' });
       }
       const storedName = path.basename(decodeURIComponent(url.pathname.slice('/attachments/'.length)));
       try {
@@ -980,17 +1058,14 @@ const server = http.createServer(async (req, res) => {
         if (isPage) return adminHtml(res, 403, '<h1>Admin disabled</h1><p>Set ADMIN_TOKEN in the environment variables.</p>');
         return adminJson(res, 403, { ok: false, error: 'Message reading is disabled.' });
       }
-      const ip = getClientIp(req);
-      if (adminBlocked(ip)) {
-        const retry = { 'Retry-After': String(RATE_WINDOW_MS / 1000) };
-        if (isPage) return adminHtml(res, 429, '<h1>Too many attempts</h1><p>Try again in 15 minutes.</p>', retry);
-        return adminJson(res, 429, { ok: false, error: 'Too many attempts.' }, retry);
-      }
-      const token = url.searchParams.get('token') || req.headers['x-admin-token'];
-      if (!tokenMatches(token)) {
-        adminFailed(ip);
-        if (isPage) return adminHtml(res, 401, '<h1>Invalid token</h1><p>Apri /admin?token=IL_TUO_ADMIN_TOKEN</p>');
-        return adminJson(res, 401, { ok: false, error: 'Invalid token.' });
+      if (!authorizeAdmin(req)) {
+        if (adminBlocked(getClientIp(req))) {
+          const retry = { 'Retry-After': String(RATE_WINDOW_MS / 1000) };
+          if (isPage) return adminHtml(res, 429, '<h1>Too many attempts</h1><p>Try again in 15 minutes.</p>', retry);
+          return adminJson(res, 429, { ok: false, error: 'Too many attempts.' }, retry);
+        }
+        if (isPage) return adminLoginPage(res, 401, '/admin');
+        return adminJson(res, 401, { ok: false, error: 'Log in at /admin first, or send the X-Admin-Token header.' });
       }
       const messages = await readMessages();
       if (!isPage) return adminJson(res, 200, { ok: true, count: messages.length, messages: messages.map(m => ({ ...m, spam: isSpam(m), read: isRead(m) })) });
@@ -1004,10 +1079,10 @@ const server = http.createServer(async (req, res) => {
           (m.subject ? `Subject: ${escapeHtml(m.subject)}<br>` : '') +
           (m.phone ? `Phone: ${escapeHtml(m.phone)}<br>` : '') +
           (m.form ? `Form: ${escapeHtml(m.form)}<br>` : '') +
-          (m.attachment ? `Attachment: <a href="/attachments/${encodeURIComponent(m.attachment.storedName)}?token=${encodeURIComponent(url.searchParams.get('token') || '')}" style="color:#8ab4f8;">${escapeHtml(m.attachment.filename)}</a> (${m.attachment.size} bytes)<br>` : '') +
+          (m.attachment ? `Attachment: <a href="/attachments/${encodeURIComponent(m.attachment.storedName)}" style="color:#8ab4f8;">${escapeHtml(m.attachment.filename)}</a> (${m.attachment.size} bytes)<br>` : '') +
           `<small>${escapeHtml(m.createdAt)}</small><p>${escapeHtml(m.message).replace(/\n/g, '<br>')}</p></article>`;
       }).join('') || '<p>No messages yet.</p>';
-      return adminHtml(res, 200, `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>Messages — ${escapeHtml(SITE_NAME)}</title></head><body style="background:#111;color:#eee;font-family:monospace;max-width:800px;margin:0 auto;padding:16px;"><h1>Received messages (${messages.length})</h1>${rows}</body></html>`);
+      return adminHtml(res, 200, `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>Messages — ${escapeHtml(SITE_NAME)}</title></head><body style="background:#111;color:#eee;font-family:monospace;max-width:800px;margin:0 auto;padding:16px;"><h1>Received messages (${messages.length})</h1><p><a href="/setup" style="color:#8ab4f8;">Setup</a></p><form method="post" action="/admin/logout"><button type="submit" style="background:none;border:1px solid #555;color:#eee;font-family:monospace;padding:6px 12px;cursor:pointer;">Log out</button></form>${rows}</body></html>`);
     }
 
     return sendJson(res, 404, { ok: false, error: 'Not found' });
@@ -1026,6 +1101,7 @@ server.listen(PORT, HOST, () => {
   console.log(`   Email (SMTP): ${SMTP_CONFIGURED ? `active -> ${EMAIL_TO} via ${SMTP_HOST}:${SMTP_PORT}` : 'disabled (local saving only, no external account)'}`);
   console.log(`   Telegram: ${TELEGRAM_CONFIGURED ? 'active' : `disabled (missing ${[!TELEGRAM_BOT_TOKEN && 'TELEGRAM_BOT_TOKEN', !TELEGRAM_CHAT_ID && 'TELEGRAM_CHAT_ID'].filter(Boolean).join(' and ')})`}`);
   console.log(`   Admin: ${ADMIN_TOKEN ? 'active' : 'disabled (ADMIN_TOKEN empty)'}`);
+  console.log(`   Proxy trust: ${TRUST_PROXY === 'cloudflare' || TRUST_PROXY === 'true' ? TRUST_PROXY : 'off (forwarded IP headers ignored; set TRUST_PROXY=cloudflare behind a Cloudflare Tunnel)'}`);
   console.log(`   Webhook: ${WEBHOOK_URL ? 'active' : 'disabled (optional)'}`);
   if (Object.keys(FORMS).length) console.log(`   Forms: ${Object.keys(FORMS).join(', ')}`);
   checkTelegramToken();
