@@ -1,6 +1,6 @@
 # my-form — Self-Hosted Contact Form Backend
 
-[![Node.js](https://img.shields.io/badge/Node.js-18%2B-339933?style=for-the-badge&logo=node.js&logoColor=white)](https://nodejs.org/)
+[![Node.js](https://img.shields.io/badge/Node.js-22.23.4%2B-339933?style=for-the-badge&logo=node.js&logoColor=white)](https://nodejs.org/)
 [![License](https://img.shields.io/badge/License-MIT-green?style=for-the-badge)](LICENSE)
 
 A lightweight, self-hosted contact form backend: a **Formspree alternative** with built-in anti-spam and a Telegram inbox, no database and no SaaS account. Built for one static site, usable for any of them: everything personal is an environment variable, nothing is hardcoded.
@@ -52,17 +52,17 @@ From a local run with three example submissions, one of them spam.
 
 ## Tech Stack
 
-- **Language:** JavaScript (ES modules, Node.js >= 18)
+- **Language:** JavaScript (ES modules, Node.js 22.23.4+, 24.22.1+ or 26.12.1+)
 - **Runtime:** Plain Node.js `http` server — no web framework
 - **Storage:** Local newline-delimited JSON (`data/messages.jsonl`)
-- **Dependency:** `nodemailer` ^10.6.7 — installed by `npm install` like any other dependency, but loaded at runtime only when SMTP is configured. The optional part is the SMTP notification feature, not the package. nodemailer 10 needs Node.js 20 or later; without SMTP, Node.js 18 is enough.
+- **Dependency:** `nodemailer` ^10.6.7 — installed by `npm install` like any other dependency, but loaded at runtime only when SMTP is configured. The optional part is the SMTP notification feature, not the package. Older Node.js lines are end-of-life and miss current security fixes, so they are not supported.
 
 ## Project Structure
 
 ```
 my-form/
 ├── server.js        # Core HTTP server, validation, rate limiter, storage & admin UI
-├── package.json     # ESM configuration and dependencies (Node >= 18)
+├── package.json     # ESM configuration and dependencies
 ├── form.html        # Drop-in HTML form + progressive fetch() script for the frontend
 ├── thanks.html      # Fallback confirmation page for non-JS form submissions
 ├── .env.example     # Environment variable template
@@ -87,7 +87,7 @@ Edit `docker-compose.yml` first: your site origin in `ALLOWED_ORIGINS` and a lon
 
 ### Prerequisites
 
-- Node.js 18 or later
+- Node.js 22.23.4+, 24.22.1+ or 26.12.1+ (patched runtime lines)
 - npm
 
 ### Installation
