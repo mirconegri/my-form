@@ -36,7 +36,7 @@ function envValue(name) {
 }
 
 // Build tag shown in /health, so you know what is actually running.
-const BUILD = '2026-12-26-hardening';
+const BUILD = '2027-01-01-reliability';
 const PORT = parseInt(process.env.PORT || '3005', 10);
 const HOST = process.env.HOST || '0.0.0.0';
 const SITE_NAME = envValue('SITE_NAME') || 'my website';
@@ -79,12 +79,26 @@ const ADMIN_TOKEN = (process.env.ADMIN_TOKEN || '').trim();
 // Forwarded IP headers are spoofable: trust them only behind a known proxy.
 // 'cloudflare' trusts CF-Connecting-IP, 'true' also X-Forwarded-For.
 const TRUST_PROXY = envValue('TRUST_PROXY').toLowerCase();
-// Redirects for classic no-JS submissions; defaults serve our own /thanks.
+// Success redirect for classic no-JS submissions; errors answer inline
+// unless REDIRECT_ERROR_URL is set (see handleContact).
 const REDIRECT_SUCCESS = process.env.REDIRECT_SUCCESS_URL || '/thanks';
-const REDIRECT_ERROR = process.env.REDIRECT_ERROR_URL || '/thanks?error=1';
 
-const MAX_BODY = 3 * 1024 * 1024; // 3 MB, room for one attachment
+// Positive-integer env override, clamped so a typo cannot disable a guard.
+function envInt(name, fallback, min, max) {
+  const value = parseInt(process.env[name] || '', 10);
+  return Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
+}
+const MAX_BODY = envInt('MAX_BODY_BYTES', 3 * 1024 * 1024, 1024, 64 * 1024 * 1024);
 const MAX_ATTACHMENT = 2 * 1024 * 1024; // 2 MB
+const BODY_TIMEOUT_MS = envInt('BODY_TIMEOUT_MS', 10000, 100, 120000); // idle gap while reading a body
+const REQUEST_TIMEOUT_MS = envInt('REQUEST_TIMEOUT_MS', 30000, 1000, 300000);
+const HEADERS_TIMEOUT_MS = envInt('HEADERS_TIMEOUT_MS', 10000, 1000, 120000);
+const MAX_CONNECTIONS = envInt('MAX_CONNECTIONS', 100, 1, 10000);
+const DEDUPE_WINDOW_MS = envInt('DEDUPE_WINDOW_MS', 15 * 60 * 1000, 1000, 24 * 3600 * 1000);
+const DISPLAY_TIME_ZONE = envValue('DISPLAY_TIME_ZONE') || 'Europe/Rome';
+// Field limits are rejected over, never silently cut (characters, not bytes).
+const FIELD_LIMITS = { name: 100, email: 254, message: 2000, subject: 150, phone: 30, _form: 50 };
+const pendingSubmissions = new Map(); // dedupe key -> promise of the saved id
 const ATTACHMENT_TYPES = { 'application/pdf': '.pdf', 'image/png': '.png', 'image/jpeg': '.jpg', 'text/plain': '.txt' };
 const RATE_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
 const RATE_MAX = 5; // max 5 submissions per window per IP
@@ -204,12 +218,23 @@ function sniffAttachmentType(data) {
   return null;
 }
 
-function clean(value, max) {
+// Strip controls plus zero-width and bidi marks that can reorder shown text.
+function clean(value) {
   if (typeof value !== 'string') return '';
   return value
-    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
-    .trim()
-    .slice(0, max);
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, '')
+    .trim();
+}
+
+const charLength = (value) => [...value].length;
+
+// Stored timestamps stay UTC ISO; humans see the display time zone.
+function formatDateTime(iso) {
+  try {
+    return new Intl.DateTimeFormat('en-GB', {
+      timeZone: DISPLAY_TIME_ZONE, dateStyle: 'medium', timeStyle: 'short',
+    }).format(new Date(iso)) + ` (${DISPLAY_TIME_ZONE})`;
+  } catch { return iso; }
 }
 
 function isValidEmail(email) {
@@ -220,6 +245,10 @@ function escapeHtml(s) {
   return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
+function escapeAttr(s) {
+  return escapeHtml(s).replace(/"/g, '&quot;');
+}
+
 function setCors(req, res) {
   const origin = req.headers.origin;
   if (origin && ALL_ORIGINS.includes(origin)) {
@@ -227,7 +256,7 @@ function setCors(req, res) {
     res.setHeader('Vary', 'Origin');
   }
   res.setHeader('Access-Control-Allow-Methods', 'POST, GET, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Idempotency-Key');
 }
 
 function sendJson(res, status, obj) {
@@ -284,6 +313,7 @@ async function sendEmail(record) {
       port: SMTP_PORT,
       secure: SMTP_PORT === 465,
       auth: { user: SMTP_USER, pass: SMTP_PASS },
+      connectionTimeout: 10000, greetingTimeout: 10000, socketTimeout: 20000,
     });
     await transporter.sendMail({
       from: SMTP_FROM,
@@ -298,14 +328,14 @@ async function sendEmail(record) {
         (record.phone ? `Phone: ${record.phone}\n` : '') +
         (record.form ? `Form: ${record.form}\n` : '') +
         (record.attachment ? `Attachment: ${record.attachment.filename} (${record.attachment.size} bytes, in /admin)\n` : '') +
-        `Date: ${record.createdAt}\n\n` +
+        `Date: ${formatDateTime(record.createdAt)}\n\n` +
         `${record.message}\n\n` +
         `---\nReply directly to this email to answer the sender.`,
       html:
         `<p><strong>New message from ${escapeHtml(SITE_NAME)}</strong></p>` +
         `<p><strong>Name:</strong> ${escapeHtml(record.name)}<br>` +
         `<strong>Email:</strong> ${escapeHtml(record.email)}<br>` +
-        `<strong>Date:</strong> ${escapeHtml(record.createdAt)}</p>` +
+        `<strong>Date:</strong> ${escapeHtml(formatDateTime(record.createdAt))}</p>` +
         `<p>${escapeHtml(record.message).replace(/\n/g, '<br>')}</p>`,
     });
     return true;
@@ -365,15 +395,18 @@ async function telegramApi(method, payload = {}, timeoutMs = 8000) {
   }
 }
 
+// Unicode isolates keep right-to-left user text from reordering the labels.
+const isolate = (value) => `\u2066${escapeHtml(value)}\u2069`;
+
 function formatRecord(record, { rescued = false } = {}) {
   return `<b>📬 New message from ${escapeHtml(SITE_NAME)}</b>${rescued ? ' (rescued from spam)' : ''}\n\n` +
-    `<b>Name:</b> ${escapeHtml(record.name)}\n` +
-    `<b>Email:</b> ${escapeHtml(record.email)}\n` +
-    (record.subject ? `<b>Subject:</b> ${escapeHtml(record.subject)}\n` : '') +
-    (record.phone ? `<b>Phone:</b> ${escapeHtml(record.phone)}\n` : '') +
-    (record.form ? `<b>Form:</b> ${escapeHtml(record.form)}\n` : '') +
-    (record.attachment ? `<b>Attachment:</b> ${escapeHtml(record.attachment.filename)} (download it from /admin)\n` : '') +
-    `\n${escapeHtml(record.message)}`;
+    `<b>Name:</b> ${isolate(record.name)}\n` +
+    `<b>Email:</b> ${isolate(record.email)}\n` +
+    (record.subject ? `<b>Subject:</b> ${isolate(record.subject)}\n` : '') +
+    (record.phone ? `<b>Phone:</b> ${isolate(record.phone)}\n` : '') +
+    (record.form ? `<b>Form:</b> ${isolate(record.form)}\n` : '') +
+    (record.attachment ? `<b>Attachment:</b> ${isolate(record.attachment.filename)} (download it from /admin)\n` : '') +
+    `\n${isolate(record.message)}`;
 }
 
 function recordKeyboard(record, { read = false } = {}) {
@@ -454,17 +487,44 @@ function classifySpam(name, email, message, previous = []) {
   return { spam: score >= 3, score, reasons };
 }
 
+// Read a body with a size cap and an idle timer; typed errors, and the
+// socket is left alive so the handler can still answer 408/413.
 function readBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
+    let settled = false;
+    let timer;
+    const fail = (code, message) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      req.pause();
+      const err = new Error(message);
+      err.code = code;
+      reject(err);
+    };
+    const armTimer = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => fail('BODY_TIMEOUT', 'Body read timed out'), BODY_TIMEOUT_MS);
+      timer.unref?.();
+    };
+    armTimer();
     req.on('data', (chunk) => {
+      if (settled) return;
+      armTimer();
       size += chunk.length;
-      if (size > MAX_BODY) { req.destroy(); reject(new Error('Body too large')); return; }
+      if (size > MAX_BODY) { fail('BODY_TOO_LARGE', 'Body too large'); return; }
       chunks.push(chunk);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks)));
-    req.on('error', reject);
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(Buffer.concat(chunks));
+    });
+    req.on('error', (err) => fail(err.code || 'BODY_ERROR', 'Body read failed'));
+    req.on('aborted', () => fail('BODY_ERROR', 'Body read aborted'));
   });
 }
 
@@ -614,7 +674,7 @@ async function handleBotCommand(rawText) {
     for (const record of shown) {
       await sendBotMessage(
         `<b>🚫 Spam</b> (${escapeHtml((record.spamReasons || []).join(', ') || 'score ' + record.spamScore)})\n\n` +
-        `<b>Name:</b> ${escapeHtml(record.name)}\n<b>Email:</b> ${escapeHtml(record.email)}\n\n${escapeHtml(record.message)}`,
+        `<b>Name:</b> ${isolate(record.name)}\n<b>Email:</b> ${isolate(record.email)}\n\n${isolate(record.message)}`,
         { inline_keyboard: [[{ text: 'Not spam', callback_data: `notspam:${record.id}` }]] },
       );
     }
@@ -712,7 +772,7 @@ async function handleBotCallback(callback) {
     await telegramApi('editMessageText', {
       chat_id: TELEGRAM_CHAT_ID,
       message_id: callback.message.message_id,
-      text: `<b>🚫 Rescued from spam</b>\n\n<b>Name:</b> ${escapeHtml(record.name)}\n<b>Email:</b> ${escapeHtml(record.email)}\n\n${escapeHtml(record.message)}\n\n✅ Moved to genuine messages.`,
+      text: `<b>🚫 Rescued from spam</b>\n\n<b>Name:</b> ${isolate(record.name)}\n<b>Email:</b> ${isolate(record.email)}\n\n${isolate(record.message)}\n\n✅ Moved to genuine messages.`,
       parse_mode: 'HTML',
       disable_web_page_preview: true,
     });
@@ -793,22 +853,70 @@ function scheduleDigest() {
   }, 30 * 1000);
 }
 
-// Receive a form submission, save it, notify if genuine.
+// Why a submission failed, in words the sender can act on.
+const ERROR_TEXT = {
+  validation: 'Some fields are missing or invalid. Check them and send again.',
+  'rate-limit': 'Too many messages from your connection. Wait 15 minutes, then send again.',
+  'too-large': 'The message or its attachment is too large. Shorten it and send again.',
+  timeout: 'The connection stalled while sending. Check it and send again.',
+  'unknown-form': 'This form is not configured on the server. Your message was not sent.',
+  server: 'The server could not save your message. Try again in a moment.',
+};
 
+// Append ?reason= / &reason= to a configured redirect, before any fragment.
+function withReason(url, reason) {
+  const [base, fragment] = String(url).split('#', 2);
+  return base + (base.includes('?') ? '&' : '?') + 'reason=' + reason + (fragment ? '#' + fragment : '');
+}
+
+// No-JS failure page: says plainly nothing was sent, keeps the typed data
+// in a retry form instead of dropping it behind a redirect.
+function submissionErrorPage(res, status, reason, fields = {}, invalid = []) {
+  const back = SITE_URL ? `<p><a href="${escapeAttr(SITE_URL)}">← back to ${escapeHtml(SITE_NAME)}</a></p>` : '';
+  const invalidNote = invalid.length
+    ? `<p>Check: ${invalid.map((name) => escapeHtml(name)).join(', ')}.</p>` : '';
+  const retry = reason === 'unknown-form' ? '' : `
+<form method="post" action="/contact">
+  ${fields._form ? `<input type="hidden" name="_form" value="${escapeAttr(fields._form)}">` : ''}
+  <p><label>Name<br><input name="name" required minlength="2" maxlength="100" autocomplete="name" value="${escapeAttr(fields.name || '')}"></label></p>
+  <p><label>Email<br><input name="email" type="email" required maxlength="254" autocomplete="email" value="${escapeAttr(fields.email || '')}"></label></p>
+  <p><label>Subject<br><input name="subject" maxlength="150" value="${escapeAttr(fields.subject || '')}"></label></p>
+  <p><label>Phone<br><input name="phone" type="tel" maxlength="30" autocomplete="tel" value="${escapeAttr(fields.phone || '')}"></label></p>
+  <p><label>Message<br><textarea name="message" required minlength="10" maxlength="2000" rows="6">${escapeHtml(fields.message || '')}</textarea></label></p>
+  <div style="position:absolute;left:-9999px;" aria-hidden="true"><label>Leave this field empty <input name="website" tabindex="-1" autocomplete="off"></label></div>
+  <p><label><input type="checkbox" name="privacy" required> I have read and accept the privacy policy.</label></p>
+  <p><button type="submit">Send again</button></p>
+</form>`;
+  return adminHtml(res, status, `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Message not sent — ${escapeHtml(SITE_NAME)}</title><style>body{background:#111;color:#eee;font-family:monospace;max-width:640px;margin:0 auto;padding:48px 16px}a{color:#f87171}.box{border:1px solid #f87171;padding:24px;margin-top:24px}input,textarea{width:100%;padding:10px;margin-top:6px;background:#1a1a1a;color:#eee;border:1px solid #555;font-family:monospace}input[type=checkbox]{width:auto}button{padding:10px 18px;background:#22c55e;border:0;font-family:monospace;cursor:pointer}</style></head><body><h1>Message not sent.</h1><div class="box"><p>${escapeHtml(ERROR_TEXT[reason] || ERROR_TEXT.server)}</p>${invalidNote}${retry}${back}</div></body></html>`);
+}
+
+// Receive a form submission, save it, notify if genuine.
 async function handleContact(req, res) {
   const ip = getClientIp(req);
   const jsonMode = wantsJson(req);
-
-  if (isRateLimited(ip)) {
-    console.log('[rate-limit] submission blocked');
-    if (jsonMode) return sendJson(res, 429, { ok: false, error: 'Too many submissions. Try again in 15 minutes.' });
-    res.writeHead(303, { Location: REDIRECT_ERROR + '&reason=rate-limit' });
-    return res.end();
-  }
+  // A configured error redirect is the site owner's choice; the default
+  // answers inline so the typed message survives for a retry.
+  const fail = (status, reason, fields, invalid, redirectError) => {
+    if (jsonMode) {
+      const error = reason === 'validation' ? 'Invalid fields.' : (ERROR_TEXT[reason] || ERROR_TEXT.server);
+      return sendJson(res, status, { ok: false, error, ...(invalid?.length ? { fields: invalid } : {}) });
+    }
+    if (redirectError) {
+      res.writeHead(303, { Location: withReason(redirectError, reason) });
+      return res.end();
+    }
+    return submissionErrorPage(res, status, reason, fields, invalid);
+  };
 
   let rawBuffer;
   try { rawBuffer = await readBody(req); }
-  catch { return jsonMode ? sendJson(res, 413, { ok: false, error: 'Message too large.' }) : (res.writeHead(303, { Location: REDIRECT_ERROR }), res.end()); }
+  catch (err) {
+    // Answer first, then drop the socket: the client may still be sending.
+    res.on('finish', () => req.destroy());
+    if (err.code === 'BODY_TOO_LARGE') return fail(413, 'too-large');
+    if (err.code === 'BODY_TIMEOUT') return fail(408, 'timeout');
+    return fail(400, 'server');
+  }
 
   const contentType = String(req.headers['content-type'] || '');
   let data;
@@ -820,19 +928,18 @@ async function handleContact(req, res) {
   } else {
     data = parseBody(rawBuffer.toString('utf8'), contentType);
   }
+  if (!data || typeof data !== 'object') data = {};
 
   // A hidden _form field picks the site in multi-site mode.
-  const formKey = clean(data._form, 50);
+  const formKey = clean(data._form);
   const formConfig = formKey ? FORMS[formKey] : null;
-  if (formKey && !formConfig) {
-    if (jsonMode) return sendJson(res, 400, { ok: false, error: 'Unknown form.', fields: ['_form'] });
-    res.writeHead(303, { Location: REDIRECT_ERROR + '&reason=unknown-form' });
-    return res.end();
-  }
   const redirectSuccess = formConfig?.redirectSuccess || REDIRECT_SUCCESS;
-  const redirectError = formConfig?.redirectError || REDIRECT_ERROR;
+  const redirectError = formConfig?.redirectError || process.env.REDIRECT_ERROR_URL || null;
+  if (charLength(formKey) > FIELD_LIMITS._form || (formKey && !formConfig)) {
+    return fail(400, 'unknown-form', {}, ['_form'], redirectError);
+  }
 
-  // Honeypot filled in means bot: fake success, save nothing.
+  // Honeypot filled in means bot: fake success, save nothing, no rate cost.
   const honeypot = String(data.website ?? data._gotcha ?? '').trim();
   if (honeypot !== '') {
     console.log('[spam] honeypot filled, message discarded');
@@ -841,86 +948,127 @@ async function handleContact(req, res) {
     return res.end();
   }
 
-  // Validate and sanitize every field.
-  const name = clean(data.name, 100);
-  const email = clean(data.email, 254).toLowerCase();
-  const message = clean(data.message, 2000);
-  const subject = clean(data.subject, 150);
-  const phone = clean(data.phone, 30);
+  // Validate every field; over-limit input is rejected, never cut down.
+  const name = clean(data.name);
+  const email = clean(data.email).toLowerCase();
+  const message = clean(data.message);
+  const subject = clean(data.subject);
+  const phone = clean(data.phone);
+  const fields = { name, email, message, subject, phone, _form: formKey };
   // Consent checkbox may be named consent or privacy.
   const privacyAccepted = [data.privacy, data.consent].some((v) => v === true || v === 'on' || v === 'true' || v === '1');
 
   const errors = [];
-  if (name.length < 2) errors.push('name');
-  if (!isValidEmail(email)) errors.push('email');
-  if (message.length < 2) errors.push('message');
+  if (charLength(name) < 2 || charLength(name) > FIELD_LIMITS.name || !/[\p{L}\p{N}]/u.test(name)) errors.push('name');
+  if (!isValidEmail(email) || charLength(email) > FIELD_LIMITS.email) errors.push('email');
+  if (charLength(message) < 10 || charLength(message) > FIELD_LIMITS.message) errors.push('message');
+  if (charLength(subject) > FIELD_LIMITS.subject) errors.push('subject');
+  if (charLength(phone) > FIELD_LIMITS.phone || (phone && !/^[+0-9][0-9 .()-]{4,29}$/.test(phone))) errors.push('phone');
   if (!privacyAccepted) errors.push('privacy');
-  if (phone && !/^[+0-9][0-9 .()-]{4,29}$/.test(phone)) errors.push('phone');
   if (attachmentFile && (attachmentFile.data.length > MAX_ATTACHMENT || sniffAttachmentType(attachmentFile.data) !== attachmentFile.type)) errors.push('attachment');
 
-  if (errors.length > 0) {
-    if (jsonMode) return sendJson(res, 400, { ok: false, error: 'Invalid fields.', fields: errors });
-    res.writeHead(303, { Location: redirectError + '&reason=validation' });
-    return res.end();
+  if (errors.length > 0) return fail(400, 'validation', fields, errors, redirectError);
+
+  // Idempotency: an explicit key, or the content itself, dedupes retries
+  // and double submits inside the window instead of saving twice.
+  const idempotencyKey = clean(String(req.headers['idempotency-key'] || data._idempotency || ''));
+  const attachmentHash = attachmentFile
+    ? crypto.createHash('sha256').update(attachmentFile.data).digest('hex') : '';
+  const dedupeKey = crypto.createHash('sha256')
+    .update(JSON.stringify([idempotencyKey, formKey, name, email, subject, phone, message, attachmentHash]))
+    .digest('hex');
+  const duplicate = (id) => jsonMode
+    ? sendJson(res, 200, { ok: true, id, duplicate: true })
+    : (res.writeHead(303, { Location: isAllowedRedirect(data._redirect) ? data._redirect : redirectSuccess }), res.end());
+
+  const pending = pendingSubmissions.get(dedupeKey);
+  if (pending) {
+    const savedId = await pending;
+    if (savedId) return duplicate(savedId);
+  }
+  const recent = (await readAllMessages()).slice(-200);
+  const stored = recent.find((m) => m.dedupeKey === dedupeKey &&
+    Date.now() - Date.parse(m.createdAt) < DEDUPE_WINDOW_MS);
+  if (stored) return duplicate(stored.id);
+
+  // Reserve the key synchronously, so a concurrent twin waits on this save.
+  let settle;
+  const reservation = new Promise((resolve) => { settle = resolve; });
+  if (pendingSubmissions.has(dedupeKey)) {
+    const savedId = await pendingSubmissions.get(dedupeKey);
+    if (savedId) return duplicate(savedId);
+    return fail(409, 'server', fields, [], redirectError);
+  }
+  pendingSubmissions.set(dedupeKey, reservation);
+  const release = (id) => { pendingSubmissions.delete(dedupeKey); settle(id); };
+
+  // Only valid, non-duplicate submissions consume the rate budget.
+  if (isRateLimited(ip)) {
+    release(null);
+    console.log('[rate-limit] submission blocked');
+    return fail(429, 'rate-limit', fields, [], redirectError);
   }
 
-  const spam = classifySpam(name, email, message, await readMessages());
-
-  // Save locally as JSONL, one line per message.
-  const record = {
-    id: crypto.randomUUID(),
-    createdAt: new Date().toISOString(),
-    name, email, message,
-    ...(subject ? { subject } : {}),
-    ...(phone ? { phone } : {}),
-    ...(formKey ? { form: formKey } : {}),
-    privacyAccepted: true,
-    spam: spam.spam,
-    spamScore: spam.score,
-    spamReasons: spam.reasons,
-  };
-  if (attachmentFile && !spam.spam) {
-    // Force the extension of the sniffed type: selfie.jpg.php cannot keep .php.
-    const ext = ATTACHMENT_TYPES[attachmentFile.type];
-    const base = path.basename(attachmentFile.filename).replace(/[^a-zA-Z0-9._-]/g, '_')
-      .replace(/\.[^.]*$/, '').slice(0, 80 - ext.length).replace(/\.+$/, '') || 'attachment';
-    const safeName = base + ext;
-    const storedName = `${record.id}-${safeName}`;
-    try {
-      await fs.mkdir(path.join(DATA_DIR, 'attachments'), { recursive: true });
-      await fs.writeFile(path.join(DATA_DIR, 'attachments', storedName), attachmentFile.data);
-      record.attachment = { filename: safeName, storedName, size: attachmentFile.data.length, type: attachmentFile.type };
-    } catch (err) {
-      console.error('[save] attachment save error:', err.message);
-    }
-  }
   try {
-    await fs.mkdir(DATA_DIR, { recursive: true });
-    await fs.appendFile(DATA_FILE, JSON.stringify(record) + '\n', 'utf8');
-  } catch (err) {
-    console.error('[save] save error:', err);
-    if (jsonMode) return sendJson(res, 500, { ok: false, error: 'Internal error. Try again later.' });
-    res.writeHead(303, { Location: redirectError });
+    const spam = classifySpam(name, email, message, recent.slice(-50));
+
+    // Save locally as JSONL, one line per message.
+    const record = {
+      id: crypto.randomUUID(),
+      createdAt: new Date().toISOString(),
+      name, email, message,
+      ...(subject ? { subject } : {}),
+      ...(phone ? { phone } : {}),
+      ...(formKey ? { form: formKey } : {}),
+      privacyAccepted: true,
+      spam: spam.spam,
+      spamScore: spam.score,
+      spamReasons: spam.reasons,
+      dedupeKey,
+    };
+    let attachmentPath = null;
+    if (attachmentFile && !spam.spam) {
+      // Force the extension of the sniffed type: selfie.jpg.php cannot keep .php.
+      const ext = ATTACHMENT_TYPES[attachmentFile.type];
+      const base = path.basename(attachmentFile.filename).replace(/[^a-zA-Z0-9._-]/g, '_')
+        .replace(/\.[^.]*$/, '').slice(0, 80 - ext.length).replace(/\.+$/, '') || 'attachment';
+      const safeName = base + ext;
+      const storedName = `${record.id}-${safeName}`;
+      attachmentPath = path.join(DATA_DIR, 'attachments', storedName);
+      await fs.mkdir(path.join(DATA_DIR, 'attachments'), { recursive: true });
+      await fs.writeFile(attachmentPath, attachmentFile.data);
+      record.attachment = { filename: safeName, storedName, size: attachmentFile.data.length, type: attachmentFile.type };
+    }
+    try {
+      await fs.mkdir(DATA_DIR, { recursive: true });
+      await fs.appendFile(DATA_FILE, JSON.stringify(record) + '\n', 'utf8');
+    } catch (err) {
+      // No orphan attachment for a record that never landed.
+      if (attachmentPath) await fs.unlink(attachmentPath).catch(() => {});
+      throw err;
+    }
+
+    // Notify fire-and-forget; spam stays silent in /admin.
+    if (spam.spam) {
+      console.log(`[spam] message saved without notification (score ${spam.score}: ${spam.reasons.join(', ')})`);
+    } else {
+      sendEmail(record).then(ok => { if (ok) console.log('[email] sent to', EMAIL_TO); }).catch(() => {});
+      if (isMuted()) console.log('[telegram] notification muted, message saved as unread');
+      else sendTelegram(record).then(ok => { if (ok) console.log('[telegram] notification sent'); }).catch(() => {});
+      sendWebhook(record).then(ok => { if (ok) console.log('[webhook] sent'); }).catch(() => {});
+    }
+
+    console.log(`[ok] Message ${record.id} saved`);
+    release(record.id);
+    if (jsonMode) return sendJson(res, 200, { ok: true, id: record.id });
+    const redirect = isAllowedRedirect(data._redirect) ? data._redirect : redirectSuccess;
+    res.writeHead(303, { Location: redirect });
     return res.end();
+  } catch (err) {
+    release(null);
+    console.error('[save] save error:', err);
+    return fail(500, 'server', fields, [], redirectError);
   }
-
-  // Notify fire-and-forget; spam stays silent in /admin.
-  if (spam.spam) {
-    console.log(`[spam] message saved without notification (score ${spam.score}: ${spam.reasons.join(', ')})`);
-  } else {
-    sendEmail(record).then(ok => { if (ok) console.log('[email] sent to', EMAIL_TO); }).catch(() => {});
-    if (isMuted()) console.log('[telegram] notification muted, message saved as unread');
-    else sendTelegram(record).then(ok => { if (ok) console.log('[telegram] notification sent'); }).catch(() => {});
-    sendWebhook(record).then(ok => { if (ok) console.log('[webhook] sent'); }).catch(() => {});
-  }
-
-  console.log(`[ok] Message ${record.id} saved`);
-
-  if (jsonMode) return sendJson(res, 200, { ok: true, id: record.id });
-
-  const redirect = isAllowedRedirect(data._redirect) ? data._redirect : redirectSuccess;
-  res.writeHead(303, { Location: redirect });
-  return res.end();
 }
 
 // ---------- Server ----------
@@ -944,7 +1092,12 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && (url.pathname === '/thanks' || url.pathname === '/thanks.html')) {
-      const back = SITE_URL ? `<p><a href="${escapeHtml(SITE_URL)}">← back to ${escapeHtml(SITE_NAME)}</a></p>` : '';
+      // An error redirect must never read as success.
+      if (url.searchParams.has('error')) {
+        const reason = url.searchParams.get('reason') || 'validation';
+        return submissionErrorPage(res, 400, ERROR_TEXT[reason] ? reason : 'server');
+      }
+      const back = SITE_URL ? `<p><a href="${escapeAttr(SITE_URL)}">← back to ${escapeHtml(SITE_NAME)}</a></p>` : '';
       return adminHtml(res, 200, `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Message sent — ${escapeHtml(SITE_NAME)}</title><style>body{background:#111;color:#eee;font-family:monospace;max-width:640px;margin:0 auto;padding:48px 16px}a{color:#22c55e}.box{border:1px solid #22c55e;padding:24px;margin-top:24px}</style></head><body><h1>Message sent.</h1><div class="box"><p>Thanks, your message has been received.<br>I will get back to you soon.</p>${back}</div></body></html>`);
     }
 
@@ -1073,14 +1226,14 @@ const server = http.createServer(async (req, res) => {
       const rows = messages.map(m => {
         const emailHtml = escapeHtml(m.email).replace(/@/g, '&#64;');
         return `<article style="border:1px solid #555;padding:12px;margin:12px 0;overflow-wrap:anywhere;">` +
-          `<strong>${escapeHtml(m.name)}</strong>` +
+          `<strong><bdi>${escapeHtml(m.name)}</bdi></strong>` +
           (isSpam(m) ? ` <strong>[SPAM${Array.isArray(m.spamReasons) && m.spamReasons.length ? ': ' + escapeHtml(m.spamReasons.join(', ')) : ''}]</strong>` : (isRead(m) ? '' : ' <strong>[UNREAD]</strong>')) + `<br>` +
           `Email: <a href="mailto:${emailHtml}" style="color:#8ab4f8;">${emailHtml}</a><br>` +
-          (m.subject ? `Subject: ${escapeHtml(m.subject)}<br>` : '') +
+          (m.subject ? `Subject: <bdi>${escapeHtml(m.subject)}</bdi><br>` : '') +
           (m.phone ? `Phone: ${escapeHtml(m.phone)}<br>` : '') +
           (m.form ? `Form: ${escapeHtml(m.form)}<br>` : '') +
           (m.attachment ? `Attachment: <a href="/attachments/${encodeURIComponent(m.attachment.storedName)}" style="color:#8ab4f8;">${escapeHtml(m.attachment.filename)}</a> (${m.attachment.size} bytes)<br>` : '') +
-          `<small>${escapeHtml(m.createdAt)}</small><p>${escapeHtml(m.message).replace(/\n/g, '<br>')}</p></article>`;
+          `<small>${escapeHtml(formatDateTime(m.createdAt))}</small><p><bdi>${escapeHtml(m.message).replace(/\n/g, '<br>')}</bdi></p></article>`;
       }).join('') || '<p>No messages yet.</p>';
       return adminHtml(res, 200, `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>Messages — ${escapeHtml(SITE_NAME)}</title></head><body style="background:#111;color:#eee;font-family:monospace;max-width:800px;margin:0 auto;padding:16px;"><h1>Received messages (${messages.length})</h1><p><a href="/setup" style="color:#8ab4f8;">Setup</a></p><form method="post" action="/admin/logout"><button type="submit" style="background:none;border:1px solid #555;color:#eee;font-family:monospace;padding:6px 12px;cursor:pointer;">Log out</button></form>${rows}</body></html>`);
     }
@@ -1093,6 +1246,12 @@ const server = http.createServer(async (req, res) => {
 });
 
 await loadBotState();
+
+// Declared limits, not Node defaults: slow clients cannot hold the server.
+server.requestTimeout = REQUEST_TIMEOUT_MS;
+server.headersTimeout = HEADERS_TIMEOUT_MS;
+server.keepAliveTimeout = 5000;
+server.maxConnections = MAX_CONNECTIONS;
 
 server.listen(PORT, HOST, () => {
   console.log(`✅ Contact backend listening on http://${HOST}:${PORT}`);

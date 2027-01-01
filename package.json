@@ -1,11 +1,12 @@
 {
   "name": "my-form",
-  "version": "3.5.1",
+  "version": "3.5.2",
   "description": "Self-hosted contact form backend with anti-spam and a Telegram inbox - local saving, no database, no SaaS account",
   "main": "server.js",
   "type": "module",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node --test test/server.test.js"
   },
   "engines": {
     "node": "^22.23.4 || ^24.22.1 || >=26.12.1"
