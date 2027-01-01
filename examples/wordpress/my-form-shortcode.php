@@ -34,16 +34,26 @@ add_shortcode('my_form', function () {
       e.preventDefault();
       var form = e.target;
       var status = document.getElementById('form-status');
+      var btn = form.querySelector('button[type="submit"]');
+      btn.disabled = true;
       status.textContent = 'Sending...';
+      // Same key on retry after a timeout, so the server saves it once.
+      form.dataset.idempotencyKey = form.dataset.idempotencyKey || crypto.randomUUID();
+      var body = new FormData(form);
+      body.append('_idempotency', form.dataset.idempotencyKey);
+      var controller = new AbortController();
+      var timer = setTimeout(function () { controller.abort(); }, 15000);
       try {
         var res = await fetch(form.action, {
           method: 'POST',
           headers: { 'Accept': 'application/json' },
-          body: new FormData(form)
+          body: body,
+          signal: controller.signal
         });
         var data = await res.json().catch(function () { return {}; });
         if (res.ok && data.ok) {
           status.textContent = 'Thanks! Message sent.';
+          delete form.dataset.idempotencyKey;
           form.reset();
         } else if (res.status === 429) {
           status.textContent = 'Too many messages. Try again in 15 minutes.';
@@ -51,7 +61,12 @@ add_shortcode('my_form', function () {
           status.textContent = 'Check the fields and try again.';
         }
       } catch (err) {
-        status.textContent = 'Network error. Try again in a moment.';
+        status.textContent = err.name === 'AbortError'
+          ? 'Timed out after 15 seconds. Your text is still here: send again, a duplicate is filtered out.'
+          : 'Network error. Try again in a moment.';
+      } finally {
+        clearTimeout(timer);
+        btn.disabled = false;
       }
     });
     </script>

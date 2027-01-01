@@ -12,10 +12,19 @@
 </style>
 </head>
 <body>
-  <h1>Message sent.</h1>
+  <h1 id="heading">Message sent.</h1>
   <div class="box">
-    <p>Thanks, your message has been received.<br>
+    <p id="text">Thanks, your message has been received.<br>
     I'll get back to you soon.</p>
   </div>
+  <script>
+    // A failed submission must never read as success.
+    if (new URLSearchParams(location.search).has('error')) {
+      document.title = 'Message not sent';
+      document.getElementById('heading').textContent = 'Message not sent.';
+      document.getElementById('text').textContent =
+        'Something went wrong and your message was not received. Go back and send it again.';
+    }
+  </script>
 </body>
 </html>

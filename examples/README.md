@@ -17,6 +17,10 @@ it in, humans never see it.
 Multi-site: add a hidden `_form` field with your site key and configure
 `FORMS` on the backend.
 
+Every example disables its button while sending, aborts a hung request
+after 15 seconds keeping the typed text, and sends an `_idempotency`
+key that is reused on retry, so a resubmit after a timeout is saved once.
+
 Optional, and appreciated: a small "Powered by my-form" link under the form
 helps other people find the project.
 
